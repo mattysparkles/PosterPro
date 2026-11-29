@@ -50,7 +50,16 @@ python3 -m venv "$release_dir/backend-venv"
 export PYTHONPATH="$source_root/backend"
 "$builder_python" -m compileall -q "$source_root/backend/app" "$source_root/backend/scripts"
 (cd "$source_root/backend" && PYTHONPATH="$source_root/backend" "$pytest_bin" -q tests) > "$release_dir/backend-tests.txt" 2>&1 || { cat "$release_dir/backend-tests.txt"; exit 4; }
-PYTHONPATH="$source_root/bridge" "$pytest_bin" -q "$source_root/bridge/tests" >> "$release_dir/backend-tests.txt" 2>&1 || { cat "$release_dir/backend-tests.txt"; exit 4; }
+bridge_test_data="$release_dir/test-results/bridge-isolated-data"
+mkdir -p "$bridge_test_data/assets" "$bridge_test_data/screenshots"
+(
+  cd "$source_root/bridge"
+  AUTOMATION_BRIDGE_DATA_DIR="$bridge_test_data" \
+  AUTOMATION_BRIDGE_ASSETS_DIR="$bridge_test_data/assets" \
+  AUTOMATION_BRIDGE_BROWSER_SCREENSHOTS_DIR="$bridge_test_data/screenshots" \
+  PYTHONPATH="$source_root/bridge" \
+  "$pytest_bin" -q "$source_root/bridge/tests"
+) >> "$release_dir/backend-tests.txt" 2>&1 || { cat "$release_dir/backend-tests.txt"; exit 4; }
 "$release_dir/backend-venv/bin/python" - <<'PY'
 from app.main import app
 from app.workers.celery_app import celery_app

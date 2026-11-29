@@ -92,7 +92,24 @@ PY
 EOF
 else
   (cd "$source_root/backend" && PYTHONPATH="$source_root/backend" "$pytest_runner" -q -p no:cacheprovider tests) > "$release_dir/backend-tests.txt" 2>&1 || { cat "$release_dir/backend-tests.txt"; exit 4; }
-  PYTHONPATH="$source_root/bridge" "$pytest_runner" -q -p no:cacheprovider "$source_root/bridge/tests" >> "$release_dir/backend-tests.txt" 2>&1 || { cat "$release_dir/backend-tests.txt"; exit 4; }
+fi
+# Bridge tests import the persistent stores, which default to ./data. Always
+# point them at this candidate's test-results directory so running a release
+# build cannot create state files in the canonical checkout or production
+# bridge profile. This also rechecks the bridge side when backend evidence is
+# reused from an identical source/runtime fingerprint.
+bridge_test_data="$release_dir/test-results/bridge-isolated-data"
+mkdir -p "$bridge_test_data/assets" "$bridge_test_data/screenshots"
+(
+  cd "$source_root/bridge"
+  AUTOMATION_BRIDGE_DATA_DIR="$bridge_test_data" \
+  AUTOMATION_BRIDGE_ASSETS_DIR="$bridge_test_data/assets" \
+  AUTOMATION_BRIDGE_BROWSER_SCREENSHOTS_DIR="$bridge_test_data/screenshots" \
+  PYTHONPATH="$source_root/bridge" \
+  "$pytest_runner" -q -p no:cacheprovider tests
+) > "$release_dir/test-results/bridge-isolated.txt" 2>&1 || { cat "$release_dir/test-results/bridge-isolated.txt"; exit 4; }
+if [[ -z "$evidence_release" ]]; then
+  cat "$release_dir/test-results/bridge-isolated.txt" >> "$release_dir/backend-tests.txt"
 fi
 cp "$release_dir/backend-tests.txt" "$release_dir/test-results/backend-bridge.txt"
 frontend_build_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("frontend_build_id",""))' "$base_release/release.json")"
