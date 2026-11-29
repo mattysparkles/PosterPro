@@ -337,7 +337,11 @@ async def test_needs_review_aggregate_excludes_vine_etv_fallback_prices(async_cl
     assert first["shipping_min_total"] is None
     assert first["net_before_shipping_total"] is None
     attention = (await async_client.get("/listings", params={"queue": "needs_attention", "page": 1, "page_size": 25})).json()
-    assert attention["total"] == 2
-    assert {row["title"] for row in attention["items"]} == {
-        "Garden Shade Cloth Kit 78 Inch", "Makita Cordless Drill Kit 18V",
-    }
+    # The Vine price is retained as an operator-review ask, while a stale
+    # destination preflight is asynchronous PosterPro work rather than an
+    # operator blocker. The genuinely missing price remains Needs Attention.
+    assert attention["total"] == 1
+    assert {row["title"] for row in attention["items"]} == {"Makita Cordless Drill Kit 18V"}
+    processing = (await async_client.get("/listings", params={"queue": "processing", "page": 1, "page_size": 25})).json()
+    assert processing["total"] == 1
+    assert {row["title"] for row in processing["items"]} == {"Garden Shade Cloth Kit 78 Inch"}
