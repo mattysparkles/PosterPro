@@ -32,7 +32,7 @@ EBAY_FREE_SHIPPING_FULFILLMENT_POLICY_ID = "260642879013"
 
 
 def ebay_fulfillment_policy_for_price(price: Any, policy_settings: dict[str, Any] | None = None) -> str | None:
-    """Return the account-scoped price-tier policy ID, or None if unsynchronized."""
+    """Return a verified, account-scoped price-tier policy ID."""
     try:
         amount = float(price)
     except (TypeError, ValueError, OverflowError):
@@ -40,9 +40,111 @@ def ebay_fulfillment_policy_for_price(price: Any, policy_settings: dict[str, Any
     if amount <= 0 or amount == float("inf") or amount != amount:
         return None
     settings = policy_settings if isinstance(policy_settings, dict) else {}
-    if amount < 25:
-        return str(settings.get("under_25_fulfillment_policy_id") or "").strip() or None
-    return str(settings.get("free_shipping_fulfillment_policy_id") or "").strip() or None
+    tier = "under_25" if amount < 25 else "at_or_above_25"
+    candidates = settings.get("policy_candidates") if isinstance(settings.get("policy_candidates"), dict) else {}
+    policies = candidates.get("fulfillment") if isinstance(candidates.get("fulfillment"), list) else []
+    if policies:
+        saved = settings.get("price_tier_policy_ids") if isinstance(settings.get("price_tier_policy_ids"), dict) else {}
+        explicit = str(saved.get(tier) or "").strip()
+        explicit_row = next((row for row in policies if isinstance(row, dict) and str(row.get("id") or row.get("fulfillmentPolicyId") or "").strip() == explicit), None)
+        if explicit_row and _policy_matches_shipping_tier(explicit_row, buyer_paid=tier == "under_25", handling_time_days=settings.get("handling_time_days")):
+            return explicit
+        legacy_key = "under_25_fulfillment_policy_id" if tier == "under_25" else "free_shipping_fulfillment_policy_id"
+        legacy_explicit = str(settings.get(legacy_key) or "").strip()
+        legacy_row = next((row for row in policies if isinstance(row, dict) and str(row.get("id") or row.get("fulfillmentPolicyId") or "").strip() == legacy_explicit), None)
+        if legacy_row and str(legacy_row.get("marketplace_id") or settings.get("marketplace_id") or "").upper() == "EBAY_US":
+            # An explicit account mapping remains authoritative when eBay's
+            # synchronized policy summary is incomplete. Full publication
+            # validation still requires the actual service/rate details.
+            return legacy_explicit
+        matches = [
+            str(row.get("id") or row.get("fulfillmentPolicyId") or "").strip()
+            for row in policies
+            if _policy_matches_shipping_tier(row, buyer_paid=tier == "under_25", handling_time_days=settings.get("handling_time_days"))
+            and str(row.get("id") or row.get("fulfillmentPolicyId") or "").strip()
+        ]
+        return matches[0] if len(matches) == 1 else None
+    saved = settings.get("price_tier_policy_ids") if isinstance(settings.get("price_tier_policy_ids"), dict) else {}
+    explicit = str(saved.get(tier) or "").strip()
+    if explicit:
+        return explicit
+    # Legacy explicit fields remain supported for account-scoped records.
+    legacy_key = "under_25_fulfillment_policy_id" if tier == "under_25" else "free_shipping_fulfillment_policy_id"
+    return str(settings.get(legacy_key) or "").strip() or None
+
+
+def ebay_price_tier_policy_ids(policy_settings: dict[str, Any] | None) -> dict[str, str]:
+    """Return unambiguous IDs for both tiers from this account's verified cache."""
+    settings = policy_settings if isinstance(policy_settings, dict) else {}
+    candidates = settings.get("policy_candidates") if isinstance(settings.get("policy_candidates"), dict) else {}
+    policies = candidates.get("fulfillment") if isinstance(candidates.get("fulfillment"), list) else []
+    saved = settings.get("price_tier_policy_ids") if isinstance(settings.get("price_tier_policy_ids"), dict) else {}
+    result: dict[str, str] = {}
+    for tier, buyer_paid, legacy_key in (
+        ("under_25", True, "under_25_fulfillment_policy_id"),
+        ("at_or_above_25", False, "free_shipping_fulfillment_policy_id"),
+    ):
+        explicit = str(saved.get(tier) or settings.get(legacy_key) or "").strip()
+        exact = next((row for row in policies if isinstance(row, dict) and str(row.get("id") or row.get("fulfillmentPolicyId") or "").strip() == explicit), None)
+        if exact and _policy_matches_shipping_tier(exact, buyer_paid=buyer_paid, handling_time_days=settings.get("handling_time_days")):
+            result[tier] = explicit
+            continue
+        if exact and str(exact.get("marketplace_id") or settings.get("marketplace_id") or "").upper() == "EBAY_US":
+            result[tier] = explicit
+            continue
+        if explicit and not policies:
+            result[tier] = explicit
+            continue
+        matches = [
+            str(row.get("id") or row.get("fulfillmentPolicyId") or "").strip()
+            for row in policies
+            if isinstance(row, dict)
+            and _policy_matches_shipping_tier(row, buyer_paid=buyer_paid, handling_time_days=settings.get("handling_time_days"))
+            and str(row.get("id") or row.get("fulfillmentPolicyId") or "").strip()
+        ]
+        if len(matches) == 1:
+            result[tier] = matches[0]
+    return result
+
+
+def _policy_matches_shipping_tier(policy: Any, *, buyer_paid: bool, handling_time_days: Any = None) -> bool:
+    """Match an already synchronized policy by marketplace, service, rate and handling."""
+    if not isinstance(policy, dict) or str(policy.get("marketplace_id") or "EBAY_US").upper() != "EBAY_US":
+        return False
+    handling = policy.get("handling_time") if isinstance(policy.get("handling_time"), dict) else {}
+    if handling_time_days is not None and handling.get("value") is not None:
+        try:
+            if int(handling["value"]) != int(handling_time_days):
+                return False
+        except (TypeError, ValueError):
+            return False
+    options = policy.get("shipping_options") if isinstance(policy.get("shipping_options"), list) else []
+    for option in options:
+        if not isinstance(option, dict) or str(option.get("option_type") or "DOMESTIC").upper() != "DOMESTIC":
+            continue
+        if str(option.get("cost_type") or "").upper() not in {"FLAT_RATE", "FIXED_RATE"}:
+            continue
+        for service in option.get("shipping_services") or []:
+            if not isinstance(service, dict):
+                continue
+            code = str(service.get("service") or service.get("shippingServiceCode") or "").replace("_", "").upper()
+            carrier = str(service.get("carrier") or service.get("shippingCarrierCode") or "").upper()
+            if carrier != "USPS" or code != "USPSPARCEL":
+                continue
+            if "ground advantage" not in str(policy.get("name") or "").casefold():
+                continue
+            free = service.get("free_shipping")
+            if free is not (not buyer_paid):
+                continue
+            cost = service.get("shipping_cost")
+            try:
+                amount = float(cost.get("value")) if isinstance(cost, dict) else float(cost)
+            except (TypeError, ValueError, OverflowError):
+                amount = 0.0 if free is True else None
+            expected = 8.0 if buyer_paid else 0.0
+            if amount is not None and abs(amount - expected) < 0.001:
+                return True
+    return False
 
 
 def normalize_shipping_policy(policy: dict | None) -> dict[str, Any]:

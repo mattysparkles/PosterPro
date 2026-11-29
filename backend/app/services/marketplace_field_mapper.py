@@ -233,10 +233,18 @@ def _destination_shipping(listing: Listing, marketplace: str, fallback: dict[str
         user_settings = getattr(getattr(listing, "user", None), "settings_json", None)
         tier_settings = user_settings.get("ebay_marketplace_policy_settings") if isinstance(user_settings, dict) else None
     selected_policy = ebay_fulfillment_policy_for_price(amount, tier_settings if isinstance(tier_settings, dict) else None)
+    tier_ids = {}
+    if isinstance(tier_settings, dict):
+        from app.services.shipping_profitability_policy import ebay_price_tier_policy_ids
+        tier_ids = ebay_price_tier_policy_ids(tier_settings)
+        try:
+            result["handling_time_days"] = max(0, min(30, int(tier_settings.get("handling_time_days", result.get("handling_time_days") or 4))))
+        except (TypeError, ValueError):
+            result["handling_time_days"] = 4
     if amount is not None and 0 < amount < 25:
-        result.update({"mode": "flat", "shipping_charge_mode": "flat", "rate_type": "flat", "shipping_payer": "buyer", "buyer_pays_shipping": True, "free_shipping": False, "shipping_cost": float((tier_settings or {}).get("buyer_paid_flat_amount") or 8.0), "domestic_service": str((tier_settings or {}).get("shipping_service_code") or "USPSParcel"), "shipping_service": str((tier_settings or {}).get("shipping_service_code") or "USPSParcel"), "fulfillment_policy_id": selected_policy, "shipping_policy_enforced": bool(selected_policy)})
+        result.update({"mode": "flat", "shipping_charge_mode": "flat", "rate_type": "flat", "shipping_payer": "buyer", "buyer_pays_shipping": True, "free_shipping": False, "shipping_cost": float((tier_settings or {}).get("buyer_paid_flat_amount") or 8.0), "domestic_service": str((tier_settings or {}).get("shipping_service_code") or "USPSParcel"), "shipping_service": str((tier_settings or {}).get("shipping_service_code") or "USPSParcel"), "fulfillment_policy_id": selected_policy, "price_tier_policy_ids": tier_ids, "shipping_policy_enforced": bool(selected_policy)})
     elif amount is not None and amount >= 25:
-        result.update({"mode": "included", "shipping_charge_mode": "included", "rate_type": "policy", "shipping_payer": "seller", "buyer_pays_shipping": False, "free_shipping": True, "fulfillment_policy_id": selected_policy, "domestic_service": str((tier_settings or {}).get("shipping_service_code") or "USPSParcel"), "shipping_service": str((tier_settings or {}).get("shipping_service_code") or "USPSParcel"), "shipping_policy_enforced": bool(selected_policy)})
+        result.update({"mode": "included", "shipping_charge_mode": "included", "rate_type": "policy", "shipping_payer": "seller", "buyer_pays_shipping": False, "free_shipping": True, "fulfillment_policy_id": selected_policy, "price_tier_policy_ids": tier_ids, "domestic_service": str((tier_settings or {}).get("shipping_service_code") or "USPSParcel"), "shipping_service": str((tier_settings or {}).get("shipping_service_code") or "USPSParcel"), "shipping_policy_enforced": bool(selected_policy)})
     elif amount is None or amount <= 0:
         result.update({"mode": "setup_required", "shipping_charge_mode": "setup_required", "free_shipping": None, "buyer_pays_shipping": None, "shipping_cost": None, "fulfillment_policy_id": None, "shipping_policy_blocker": "A valid positive price is required before selecting a shipping policy."})
     return result
@@ -358,6 +366,11 @@ def _shared_payload(listing: Listing, marketplace: str | None = None) -> dict[st
             "parcel_weight": shipping.get("parcel_weight"),
             "shipping_payer": shipping.get("shipping_payer"),
             "shipping_method": shipping.get("shipping_method"),
+            # Preserve the verified, account-scoped tier mapping through this
+            # normalized payload. The eBay adapter needs it to select the
+            # existing policy again when price changes.
+            "fulfillment_policy_id": shipping.get("fulfillment_policy_id"),
+            "price_tier_policy_ids": shipping.get("price_tier_policy_ids"),
         },
     }
 
@@ -414,6 +427,7 @@ def build_marketplace_payload(listing: Listing, marketplace: str) -> dict[str, A
             "image_urls": shared["image_urls"],
             "shipping_policy": {
                 "fulfillment_policy_id": destination_shipping.get("fulfillment_policy_id"),
+                "price_tier_policy_ids": destination_shipping.get("price_tier_policy_ids"),
                 "mode": destination_shipping.get("mode"),
                 "service": destination_shipping.get("domestic_service"),
                 "free_shipping": destination_shipping.get("free_shipping"),

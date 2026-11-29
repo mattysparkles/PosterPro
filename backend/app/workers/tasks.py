@@ -5077,25 +5077,40 @@ def refresh_listing_marketplace_preflight_task(self, listing_id: int, marketplac
 
 @celery_app.task(name="sweep_legacy_listing_preflights")
 def sweep_legacy_listing_preflights_task(batch_size: int = 25) -> dict[str, int]:
-    """Boundedly enqueue missing/stale preflight for prepared eBay drafts."""
+    """Boundedly enqueue missing/stale preflight for prepared draft destinations."""
     from app.models.enums import ListingStatus
     queued = skipped = 0
     with SessionLocal() as db:
-        rows = db.execute(select(Listing.id).where(
-            Listing.source_type == "amazon_vine",
+        rows = db.execute(select(Listing).where(
             Listing.ebay_listing_id.is_(None), Listing.sold_at.is_(None), Listing.quantity > 0,
             or_(Listing.listing_price > 0, Listing.buy_it_now_price > 0, Listing.suggested_price > 0, Listing.start_price > 0),
             Listing.status.not_in([ListingStatus.PUBLISHED, ListingStatus.archived]),
             Listing.restricted_review_required.is_(False),
+            Listing.processing_state.in_(["complete", "completed", "processed", "ready", "needs_attention", "blocked", "quality_repair_required", "retry"]),
             not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%")),
             not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%")),
-            Listing.processing_state.in_(["complete", "completed", "processed", "ready", "needs_attention", "blocked", "quality_repair_required", "retry"]),
         ).order_by(Listing.updated_at.asc(), Listing.id.asc()).limit(2000)).scalars().all()
-        listing_ids = [int(value) for value in rows]
-    for lid in listing_ids:
-        result = queue_listing_marketplace_preflight(lid, "ebay", reason="legacy_missing_or_stale_preflight_sweep")
-        queued += int(bool(result.get("queued")))
-        skipped += int(not result.get("queued"))
-        if queued >= max(1, min(int(batch_size or 25), 50)):
+        candidates = []
+        for listing in rows:
+            data = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
+            targets = [str(value).strip().lower() for value in (data.get("targets") or []) if str(value).strip()]
+            channels = data.get("channels") if isinstance(data.get("channels"), dict) else {}
+            targets = [target for target in dict.fromkeys(targets) if not isinstance(channels.get(target), dict) or channels[target].get("enabled", True)]
+            if not targets:
+                prior = data.get("marketplace_preflight") if isinstance(data.get("marketplace_preflight"), dict) else {}
+                prior_rows = prior.get("by_marketplace") if isinstance(prior.get("by_marketplace"), dict) else {}
+                targets = [str(target).strip().lower() for target, row in prior_rows.items() if isinstance(row, dict) and str(target).strip()]
+            if targets:
+                candidates.append((int(listing.id), targets))
+        listing_ids = [listing_id for listing_id, _targets in candidates]
+    limit = max(1, min(int(batch_size or 25), 50))
+    for lid, targets in candidates:
+        for target in targets:
+            result = queue_listing_marketplace_preflight(lid, target, reason="legacy_missing_or_stale_preflight_sweep")
+            queued += int(bool(result.get("queued")))
+            skipped += int(not result.get("queued"))
+            if queued >= limit:
+                break
+        if queued >= limit:
             break
     return {"scanned": len(listing_ids), "queued": queued, "skipped": skipped}

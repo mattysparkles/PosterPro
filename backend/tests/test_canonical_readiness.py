@@ -123,17 +123,17 @@ def test_review_marker_without_target_preflight_is_not_reviewable(db_session):
 def test_verified_flat_tier_policy_overrides_stale_shipping_setup_marker(db_session):
     policies = [
         {
-            "id": "tier-under-25", "marketplace_id": "EBAY_US",
+            "id": "tier-under-25", "name": "USPS Ground Advantage $8 Buyer Pays", "marketplace_id": "EBAY_US",
             "shipping_options": [{"cost_type": "FLAT_RATE", "shipping_services": [{
-                "service": "USPSParcel", "free_shipping": False,
+                "carrier": "USPS", "service": "USPSParcel", "free_shipping": False,
                 "shipping_cost": {"value": "8.0", "currency": "USD"},
             }]}],
         },
         {
-            "id": "tier-free", "marketplace_id": "EBAY_US",
-            "shipping_options": [{"cost_type": "CALCULATED", "shipping_services": [{
-                "service": "USPSParcel", "free_shipping": True,
-                "shipping_cost": None,
+            "id": "tier-free", "name": "USPS Ground Advantage Free", "marketplace_id": "EBAY_US",
+            "shipping_options": [{"cost_type": "FLAT_RATE", "shipping_services": [{
+                "carrier": "USPS", "service": "USPSParcel", "free_shipping": True,
+                "shipping_cost": {"value": "0.00", "currency": "USD"},
             }]}],
         },
     ]
@@ -163,8 +163,8 @@ def test_verified_flat_tier_policy_overrides_stale_shipping_setup_marker(db_sess
 
 def test_flat_and_free_ebay_tiers_ignore_amazon_estimated_package_measurements(db_session):
     policies = [
-        {"id": "tier-under-25", "marketplace_id": "EBAY_US", "shipping_options": [{"cost_type": "FLAT_RATE", "shipping_services": [{"service": "USPSParcel", "free_shipping": False, "shipping_cost": {"value": "8.0", "currency": "USD"}}]}]},
-        {"id": "tier-free", "marketplace_id": "EBAY_US", "shipping_options": [{"cost_type": "CALCULATED", "shipping_services": [{"service": "USPSParcel", "free_shipping": True, "shipping_cost": None}]}]},
+        {"id": "tier-under-25", "name": "USPS Ground Advantage $8 Buyer Pays", "marketplace_id": "EBAY_US", "shipping_options": [{"cost_type": "FLAT_RATE", "shipping_services": [{"carrier": "USPS", "service": "USPSParcel", "free_shipping": False, "shipping_cost": {"value": "8.0", "currency": "USD"}}]}]},
+        {"id": "tier-free", "name": "USPS Ground Advantage Free", "marketplace_id": "EBAY_US", "shipping_options": [{"cost_type": "FLAT_RATE", "shipping_services": [{"carrier": "USPS", "service": "USPSParcel", "free_shipping": True, "shipping_cost": {"value": "0.00", "currency": "USD"}}]}]},
     ]
     user = User(email="readiness-estimated-parcels@example.com", settings_json={"ebay_marketplace_policy_settings": {"marketplace_id": "EBAY_US", "fulfillment_policy_id": "tier-free", "under_25_fulfillment_policy_id": "tier-under-25", "free_shipping_fulfillment_policy_id": "tier-free", "buyer_paid_flat_amount": 8.0, "handling_time_days": 4, "policy_candidates": {"fulfillment": policies}}})
     db_session.add(user); db_session.flush()
@@ -204,22 +204,42 @@ def test_missing_shipping_measurements_do_not_require_setup_for_price_tier_polic
     assert result["publishable"] is False
 
 
-def test_complete_import_with_missing_preflight_cannot_surface_as_needs_review(db_session):
+def test_complete_import_with_missing_preflight_waits_for_automatic_check_without_manual_blocker(db_session):
     user = User(email="readiness-missing-preflight-review@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="amazon_vine", processing_state="complete", needs_review=True,
-        title="Specific Product", description="A detailed product description with supported facts and buyer information.",
-        category_id="123", category_suggestion="Home & Garden", listing_price=42,
+        title="Acme Compact Travel Lantern Model L40", description="Compact Acme travel lantern, model L40, with an included rechargeable light assembly and supported product facts.",
+        category_id="123", category_suggestion="Home & Garden > Lighting", listing_price=42,
         listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
         condition_data={"operator_review_required": False},
         shipping_profile={"manual_measurement_needed": False},
+        source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}},
         marketplace_data={"targets": ["ebay"]},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["queue"] == "PROCESSING"
     assert result["review_required"] is False
     assert result["publishable"] is False
-    assert any("run a fresh marketplace preflight" in reason.lower() for reason in result["blocking_reasons"])
+    assert result["destination_preflight_pending"] is True
+    assert not any("run a fresh marketplace preflight" in reason.lower() for reason in result["blocking_reasons"])
+
+
+def test_queued_destination_preflight_is_processing_not_attention(db_session):
+    user = User(email="readiness-queued-preflight@example.com"); db_session.add(user); db_session.flush()
+    listing = Listing(
+        user_id=user.id, source_type="amazon_vine", processing_state="complete", needs_review=True,
+        title="Acme Compact Travel Lantern Model L40", description="Compact Acme travel lantern, model L40, with an included rechargeable light assembly and supported product facts.",
+        category_id="123", category_suggestion="Home & Garden > Lighting", listing_price=42,
+        listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
+        condition_data={"operator_review_required": False}, shipping_profile={"manual_measurement_needed": False},
+        source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}},
+        marketplace_data={"targets": ["ebay"], "marketplace_preflight_jobs": {"by_marketplace": {"ebay": {"status": "queued"}}}},
+    )
+    result = canonical_listing_readiness(listing)
+    assert result["queue"] == "PROCESSING"
+    assert result["destination_preflight_pending"] is True
+    assert result["review_required"] is False
+    assert not any("preflight" in str(reason).lower() for reason in result["blocking_reasons"])
 
 
 def test_disabled_stale_target_does_not_hold_intake_preflight_pending(db_session):
@@ -709,7 +729,7 @@ def test_stale_passing_destination_is_not_reviewable(db_session):
         marketplace_data={"targets":["ebay"], "marketplace_preflight":{"by_marketplace":{"ebay":stale}}},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["queue"] == "PROCESSING"
     assert result["review_required"] is False
 
 
@@ -924,6 +944,7 @@ def test_stale_ebay_image_rejection_does_not_override_canonical_image_readiness(
             "ebay": _preflight("blocked", [{"code":"EBAY_IMAGE_URL_INVALID", "message":"One or more eBay images were rejected"}])
         }}}
     )
+    _stamp_current_preflight(listing)
     result = canonical_listing_readiness(listing, marketplace="ebay")
     assert result["canonical_product_complete"] is True
     assert result["queue"] == "NEEDS_ATTENTION"
@@ -964,24 +985,26 @@ def test_legacy_marketplace_error_does_not_block_complete_vine_review(db_session
     assert result["destination_publishable"] is None
 
 
-def test_missing_destination_preflight_does_not_block_complete_product_review(db_session):
+def test_missing_destination_preflight_is_automatically_pending_without_manual_blocker(db_session):
     user = User(email="readiness-missing-preflight@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="amazon_vine", processing_state="complete",
         processing_stage="quality_gate", needs_review=False, status="processed",
-        title="Specific product title", description="A detailed product description with supported facts for the operator to review.",
-        category_id="123", category_suggestion="Home & Garden > Household Supplies & Cleaning > Air Purifiers", listing_price=42,
+        title="Acme Compact Travel Lantern Model L40", description="Compact Acme travel lantern, model L40, with an included rechargeable light assembly and supported product facts.",
+        category_id="123", category_suggestion="Home & Garden > Lighting", listing_price=42,
         listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
         condition_data={"operator_review_required": False},
         shipping_profile={"manual_measurement_needed": False},
+        source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}},
         marketplace_data={"targets": ["ebay", "facebook"]},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["queue"] == "PROCESSING"
     assert result["processing_complete"] is False
     assert result["publishable"] is False
-    assert result["attention_required"] is True
-    assert any("run a fresh marketplace preflight" in reason.lower() for reason in result["blocking_reasons"])
+    assert result["attention_required"] is False
+    assert result["destination_preflight_pending"] is True
+    assert not any("run a fresh marketplace preflight" in reason.lower() for reason in result["blocking_reasons"])
 
 
 def test_non_retryable_preflight_blocker_is_not_masked_by_pending_pricing(db_session):

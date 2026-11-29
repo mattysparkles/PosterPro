@@ -682,7 +682,6 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
     machine_pricing_pending = False
     machine_description_pending = False
     machine_preflight_pending = False
-    preflight_action_required = False
     # Media-recovery rows are Google Photos/timeline-derived intake too.  They
     # used to bypass this gate solely because their legacy source label differed
     # from ``google_photos_album``, allowing arbitrary $17.99-style defaults
@@ -776,11 +775,16 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
             scheduled_retry_for_preflight = next_retry_for_preflight > datetime.now(UTC).replace(tzinfo=None)
         else:
             scheduled_retry_for_preflight = False
+        queued_preflight_active = any(
+            isinstance(preflight_jobs.get(target), dict)
+            and str(preflight_jobs[target].get("status") or "").lower() in {"queued", "running", "retrying"}
+            for target in target_markets
+        )
         preflight_work_active = current_state_for_preflight in {
             "processing", "pending", "queued", "retry", "enriching", "source_enrichment",
             "image_enrichment", "category_resolution", "title_generation", "description_generation",
             "item_specific_mapping", "pricing_research", "quality_validation",
-        } or scheduled_retry_for_preflight
+        } or scheduled_retry_for_preflight or queued_preflight_active
         has_current_failure = any(
             isinstance(preflight_rows.get(target), dict)
             and _preflight_recent(preflight_rows[target], listing)
@@ -791,10 +795,9 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
             )
             for target in target_markets
         )
-        machine_preflight_pending = preflight_work_active and not has_current_failure
-        if not preflight_work_active and not has_current_failure:
-            preflight_action_required = True
-            blockers.append("Run a fresh marketplace preflight for the selected destination before review.")
+        # A missing/stale preflight is PosterPro work. The bounded sweep
+        # schedules it; it is not a permanent defect or a manual action.
+        machine_preflight_pending = (preflight_work_active or queued_preflight_active) and not has_current_failure
     # Preserve worker truth for legacy rows whose only persisted reason was
     # the old aggregate preflight marker, without exposing that marker as a
     # canonical product blocker.
@@ -1434,9 +1437,18 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
         or human_destination_blocker
         or non_retryable_preflight_blocker
         or supplemental_destination_failure
-        or preflight_action_required
         or explicit_data_actions
         or (transient_processing and has_exhausted_human_blocker and bool(actionable_blockers))
+        # A background preflight refresh must not hide separate, actionable
+        # product defects (for example an unverified category or missing
+        # identity fields). With no concrete blocker, pending preflight stays
+        # in Processing and never asks the operator to rerun it.
+        or (
+            destination_preflight_pending
+            and processing_state not in auto_work_states
+            and not scheduled_retry_for_preflight
+            and bool(actionable_blockers)
+        )
         or (not transient_processing and bool(actionable_blockers))
     )
     # A listing cannot be publishable while enrichment/processing is still in

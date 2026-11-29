@@ -8,7 +8,7 @@ lock_path="${POSTERPRO_DEPLOY_LOCK:-/run/lock/posterpro-deploy.lock}"
 health_url="${POSTERPRO_BACKEND_HEALTH_URL:-https://posterpro.sparkleserver.site/api/health}"
 frontend_url="${POSTERPRO_FRONTEND_HEALTH_URL:-https://posterpro.sparkleserver.site/}"
 canonical_repo="${POSTERPRO_CANONICAL_REPO:-/opt/apps/posterpro/canonical}"
-units="${POSTERPRO_SYSTEMD_UNITS:-posterpro-backend.service posterpro-frontend.service}"
+units="${POSTERPRO_SYSTEMD_UNITS:-posterpro-backend.service posterpro-frontend.service posterpro-beat.service posterpro-vine-worker.service posterpro-publish-worker.service posterpro-publish-dispatcher.service posterpro-automation-bridge.service posterpro-inventory-worker.service}"
 health_retries="${POSTERPRO_HEALTH_RETRIES:-20}"
 health_retry_delay="${POSTERPRO_HEALTH_RETRY_DELAY:-2}"
 

@@ -312,6 +312,12 @@ def derive_shipping_profile(
     valid_price = bool(price is not None and math.isfinite(price) and price > 0)
     account_policy_settings = listing.get("ebay_shipping_policy_settings")
     account_policy_settings = account_policy_settings if isinstance(account_policy_settings, dict) else None
+    from app.services.shipping_profitability_policy import ebay_price_tier_policy_ids
+    tier_policy_ids = ebay_price_tier_policy_ids(account_policy_settings)
+    try:
+        handling_time_days = max(0, min(30, int((account_policy_settings or {}).get("handling_time_days", policy.get("handling_time_days", 4)))))
+    except (TypeError, ValueError):
+        handling_time_days = 4
     selected_mode = under_mode if policy["shipping_policy_enabled"] and under_threshold else over_mode
     existing_buyer_pays = bool(existing.get("buyer_pays_shipping"))
     existing_free_shipping = bool(existing.get("free_shipping"))
@@ -348,6 +354,8 @@ def derive_shipping_profile(
         "shipping_setup_required": not valid_price,
         "shipping_measurements_required": False,
         "fulfillment_policy_id": ebay_fulfillment_policy_for_price(price, account_policy_settings),
+        "price_tier_policy_ids": tier_policy_ids,
+        "handling_time_days": handling_time_days,
         "source_confidence": existing.get("source_confidence") or {},
         "estimated": estimated,
         "estimated_fields": list(dict.fromkeys(estimated_fields)),

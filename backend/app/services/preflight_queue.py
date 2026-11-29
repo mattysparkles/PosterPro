@@ -84,7 +84,7 @@ def queue_listing_marketplace_preflight(listing_id: int, marketplace: str, *, re
         refresh_listing_marketplace_preflight_task.apply_async(
             args=[int(listing_id), market, fingerprint],
             kwargs={"reason": str(reason or "publication_inputs_changed")[:120]},
-            queue="posterpro",
+            queue="posterpro-inventory",
             task_id=f"preflight-{int(listing_id)}-{market}-{fingerprint[:24]}",
         )
         return {"queued": True, "status": "queued", "fingerprint": fingerprint}

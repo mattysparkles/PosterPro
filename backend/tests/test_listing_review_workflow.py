@@ -5,9 +5,11 @@ from app.services.listing_review import (
     derive_condition_data,
     derive_shipping_profile,
     normalize_listing_images,
+    shipping_policy_for_user,
     sync_listing_review_state,
     summarize_listing_readiness,
 )
+from app.services.marketplace_field_mapper import build_marketplace_payload
 from app.workers import tasks
 import pytest
 
@@ -39,6 +41,30 @@ def test_review_state_derives_shipping_from_listing_price(price, policy_id, buye
     assert listing.shipping_profile["free_shipping"] is free_shipping
     assert listing.shipping_profile["shipping_charge_mode"] == charge_mode
     assert listing.shipping_profile["shipping_setup_required"] is False
+
+
+def test_account_verified_shipping_policy_ids_survive_payload_normalization_and_reprice():
+    policies = [
+        {"id": "268025029013", "name": "PosterPro USPS Ground Advantage $8 buyer pays", "marketplace_id": "EBAY_US", "handling_time": {"value": 4, "unit": "DAY"}, "shipping_options": [{"option_type": "DOMESTIC", "cost_type": "FLAT_RATE", "shipping_services": [{"carrier": "USPS", "service": "USPSParcel", "free_shipping": False, "shipping_cost": {"value": "8.00"}}]}]},
+        {"id": "268025032013", "name": "PosterPro USPS Ground Advantage Free", "marketplace_id": "EBAY_US", "handling_time": {"value": 4, "unit": "DAY"}, "shipping_options": [{"option_type": "DOMESTIC", "cost_type": "FLAT_RATE", "shipping_services": [{"carrier": "USPS", "service": "USPSParcel", "free_shipping": True, "shipping_cost": {"value": "0.00"}}]}]},
+    ]
+    user = User(email="verified-shipping-tiers@example.com", settings_json={
+        "ebay_marketplace_policy_settings": {
+            "policy_candidates": {"fulfillment": policies},
+            "handling_time_days": 4,
+        }
+    })
+    listing = Listing(user_id=1, user=user, title="Prepared product", listing_price=19.99, source_type="amazon_vine")
+    sync_listing_review_state(listing=listing)
+    low = build_marketplace_payload(listing, "ebay")["shipping_policy"]
+    assert low["fulfillment_policy_id"] == "268025029013"
+    assert low["price_tier_policy_ids"] == {"under_25": "268025029013", "at_or_above_25": "268025032013"}
+    assert low["handling_time_days"] == 4
+
+    listing.listing_price = 39.99
+    high = build_marketplace_payload(listing, "ebay")["shipping_policy"]
+    assert high["fulfillment_policy_id"] == "268025032013"
+    assert high["free_shipping"] is True
 
 
 def test_normalize_listing_images_deduplicates_stable_intake_photo_ids():
