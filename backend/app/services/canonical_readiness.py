@@ -37,6 +37,12 @@ def _is_destination_blocker(value: str) -> bool:
             "destination preflight", "destination readiness remains externally blocked",
             "browser extension is offline", "facebook browser extension",
             "facebook browser workflow", "facebook safe form diagnostic",
+            # Historical Vine and other listing workers persisted this eBay
+            # submission gate in the listing-wide processing column. It is a
+            # destination image authorization requirement, not a defect in
+            # the shared draft. Keep it in eBay preflight while allowing a
+            # complete draft to reach operator review.
+            "ebay submission requires at least one approved seller photo or authorized catalog/manufacturer image",
             # Older publish workers persisted this generic destination result
             # in the listing-wide processing column. It is not a canonical
             # product defect and must not keep an otherwise complete Vine row

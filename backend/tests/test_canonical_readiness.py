@@ -40,6 +40,86 @@ def test_legacy_photo_blocker_does_not_poison_canonical_seo_or_bulk_readiness():
     assert "Photos missing" not in seo_blockers
 
 
+def test_legacy_ebay_image_submission_gate_does_not_block_vine_operator_review(db_session):
+    user = User(email="readiness-vine-ebay-image-gate@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        user=user,
+        status=ListingStatus.draft,
+        source_type="amazon_vine",
+        processing_state="complete",
+        processing_blocking_reason=(
+            "eBay submission requires at least one approved seller photo or "
+            "authorized catalog/manufacturer image."
+        ),
+        title="ARCCAPTAIN Cut60 60 Amp Plasma Cutter with Pilot Arc",
+        description=(
+            "ARCCAPTAIN Cut60 plasma cutter with a 60 amp output, pilot arc, "
+            "and a product-specific set of included accessories."
+        ),
+        listing_price=199.99,
+        quantity=1,
+        category_id="123",
+        category_suggestion="Tools > Plasma Cutters",
+        item_specifics={"Brand": "ARCCAPTAIN", "Model": "Cut60"},
+        image_urls=["https://images.example.test/cut60.jpg"],
+        listing_images=[{
+            "storage_path": "https://images.example.test/cut60.jpg",
+            "source_platform": "amazon",
+            "is_reference": True,
+            "operator_state": "approved",
+            "role": "primary",
+        }],
+        condition="New",
+        condition_data={"condition_bucket": "new", "operator_review_required": False},
+        shipping_profile={"manual_measurement_needed": False},
+        source_metadata={
+            "asin": "B0CUT60TEST",
+            "category_validation": {
+                "status": "valid_local",
+                "category_id": "123",
+                "full_path": "Tools > Plasma Cutters",
+            },
+        },
+        marketplace_data={
+            "targets": ["ebay"],
+            "marketplace_preflight": {"by_marketplace": {"ebay": {
+                "marketplace": "ebay",
+                "status": "blocked",
+                "preparation_status": "ready",
+                "preparation_blockers": [],
+                "blockers": [{
+                    "code": "EBAY_IMAGES_MISSING",
+                    "message": "eBay image redistribution authorization is required before submission.",
+                    "retryable": True,
+                }],
+                "policy_summary": {"fulfillment_policy_validation": {
+                    "valid": True,
+                    "policy_id": "test-ebay-fulfillment",
+                    "buyer_pays_shipping": False,
+                    "free_shipping": True,
+                    "services": [{"service": "USPSParcel", "cost_type": "FLAT_RATE", "free_shipping": True}],
+                }},
+                "category_summary": {"category_id": "123", "leaf_verified": True},
+                "last_checked_at": datetime.now(UTC).isoformat(),
+            }}},
+        },
+    )
+    db_session.add(listing)
+    db_session.flush()
+    _stamp_current_preflight(listing)
+
+    result = canonical_listing_readiness(listing, marketplace="ebay")
+
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["review_required"] is True
+    assert result["publishable"] is False
+    assert result["destination_publishable"] is False
+    assert any("image redistribution authorization" in str(reason).lower() for reason in result["destination_blocking_reasons"])
+
+
 def _preflight(status="ready", blockers=None, *, category_id="123", **extra):
     return {
         "status": status,
