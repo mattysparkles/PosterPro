@@ -29,6 +29,11 @@ Python and Node lock hashes, and runtime versions all match. The manifest
 records the evidence commit and output checksum; it does not report reused
 tests as newly run.
 
+Set `POSTERPRO_SKIP_RELEASE_RETENTION=true` for an activation when existing
+release artifacts must be preserved for a specific rollback or investigation.
+The normal policy remains enabled by default; skipping retention does not alter
+the active/rollback link or remove any release.
+
 ## Retention and source snapshots
 
 - A successful activation runs `prune_releases.py --apply`; the daily `posterpro-release-retention.timer` repeats the same guarded policy. A dated effective-after marker is required. Artifacts predating that marker remain untouched pending explicit review, so installing the safeguard cannot silently broaden an already approved cleanup. For artifacts created after the marker, keep the active release and the three newest eligible production releases, the two newest candidates for their first day, and never remove unknown/malformed artifacts, symlink-referenced releases, or a release still used by a process. Candidates older than seven days are eligible for removal. A dry run is the default; use `--apply` only from the retention service or an explicitly reviewed operator run.

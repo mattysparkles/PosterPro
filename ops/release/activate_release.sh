@@ -141,7 +141,9 @@ if ! wait_for_health "$health_url" || ! wait_for_health "$frontend_url"; then
   exit 4
 fi
 retention_script="$canonical_repo/ops/release/prune_releases.py"
-if [[ -f "$retention_script" ]]; then
+if [[ "${POSTERPRO_SKIP_RELEASE_RETENTION:-false}" == "true" ]]; then
+  echo "Release retention skipped by explicit deployment setting; existing artifacts preserved."
+elif [[ -f "$retention_script" ]]; then
   if ! python3 "$retention_script" --apply; then
     echo "WARNING: post-deployment release retention did not complete; no activation rollback was needed." >&2
   fi
