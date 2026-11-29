@@ -120,3 +120,65 @@ def test_legacy_queued_preflight_is_redelivered_to_isolated_queue(db_session, mo
     assert result["queued"] is True
     assert dispatched[0][1]["queue"] == "posterpro-preflight"
     assert dispatched[0][1]["task_id"] == f"preflight-{listing.id}-ebay-{fingerprint[:24]}"
+
+
+def test_completed_preflight_keeps_reviewable_draft_in_approval_queue_when_publish_is_blocked(db_session, monkeypatch):
+    user = User(email="preflight-review-vs-publish@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        status=ListingStatus.draft,
+        source_type="amazon_vine",
+        processing_state="queued",
+        title="Acme compact travel lantern model L40",
+        description="Compact travel lantern with the correct model and included parts.",
+        listing_price=29.99,
+        quantity=1,
+        custom_labels=[],
+        marketplace_data={
+            "targets": ["ebay"],
+            "marketplace_preflight_jobs": {"by_marketplace": {"ebay": {
+                "status": "queued", "fingerprint": "test-fingerprint", "attempts": 0,
+            }}},
+        },
+    )
+    db_session.add(listing)
+    db_session.commit()
+
+    class PreflightService:
+        def preflight_listing(self, db, row, marketplace, *, allow_live_metadata_refresh):  # noqa: ARG002
+            return {
+                "marketplace": marketplace,
+                "status": "blocked",
+                "blockers": [{"code": "EBAY_IMAGES_MISSING", "message": "Destination image authorization is missing."}],
+                "warnings": [],
+            }
+
+        def cache_preflight_summary(self, db, row, preflight):  # noqa: ARG002
+            return preflight
+
+    monkeypatch.setattr(tasks, "MarketplacePreflightService", PreflightService)
+    monkeypatch.setattr(tasks, "publication_payload_hash", lambda row, marketplace: "test-fingerprint")
+    monkeypatch.setattr(tasks, "canonical_listing_readiness", lambda row, marketplace=None: {
+        "queue": "NEEDS_REVIEW",
+        "publishable": False,
+        "destination_preflight_pending": False,
+        "blocking_reasons": [],
+    })
+
+    result = tasks.refresh_listing_marketplace_preflight_task.run(
+        listing.id, "ebay", "test-fingerprint", reason="regression_test",
+    )
+
+    db_session.expire_all()
+    saved = db_session.get(Listing, listing.id)
+    assert result["status"] == "completed"
+    assert result["publishable"] is False
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert saved.needs_review is True
+    assert saved.processing_state == "complete"
+    assert str(saved.status.value if hasattr(saved.status, "value") else saved.status).lower() == "draft"
+    job = saved.marketplace_data["marketplace_preflight_jobs"]["by_marketplace"]["ebay"]
+    assert job["publishable"] is False
+    assert job["blockers"][0]["code"] == "EBAY_IMAGES_MISSING"

@@ -10,6 +10,17 @@ The first clean GitHub-lineage release may use `source-lineage-baseline.json` on
 
 The full `build_runtime_release.sh` remains the required path for backend, worker, bridge, or migration changes and emits a candidate that must pass the runtime and migration release gates. The frontend fast path emits a production release only for compatible UI/extension-only changes based on the currently active, checksummed immutable release. Activation verifies the candidate's checksums, chronology, source ancestry or the one-time verified lineage transition, serialized lock, and bounded public health checks; failed health restores the previous symlink and restarts the configured service set on that release.
 
+For backend/application-worker-only changes, `build_backend_runtime_release.sh`
+runs the full backend and bridge test suites against the exact clean `main`
+commit and packages that source with the active immutable frontend artifact.
+It refuses frontend, bridge, extension, printer-agent, migration, or dependency
+lock changes. The frontend artifact is reused only from the checksum-verified
+active release, with unchanged frontend source and lock inputs. The Python
+environment is copied and its console-script shebangs are rebased into the new
+release so activation does not depend on an older release directory. This path
+still emits a runtime candidate; normal migration, promotion, deployment-lock,
+health, and rollback checks remain mandatory.
+
 ## Retention and source snapshots
 
 - A successful activation runs `prune_releases.py --apply`; the daily `posterpro-release-retention.timer` repeats the same guarded policy. A dated effective-after marker is required. Artifacts predating that marker remain untouched pending explicit review, so installing the safeguard cannot silently broaden an already approved cleanup. For artifacts created after the marker, keep the active release and the three newest eligible production releases, the two newest candidates for their first day, and never remove unknown/malformed artifacts, symlink-referenced releases, or a release still used by a process. Candidates older than seven days are eligible for removal. A dry run is the default; use `--apply` only from the retention service or an explicitly reviewed operator run.

@@ -5015,12 +5015,32 @@ def refresh_listing_marketplace_preflight_task(self, listing_id: int, marketplac
             or str(archive_state.get("status") or "").lower() in {"archived", "unpublished", "remote_state_unknown", "partially_unpublished", "unpublishing", "archive_failed"}
         )
         if not preserve_lifecycle:
-            if publishable and canonical.get("queue") == "NEEDS_REVIEW":
+            canonical_queue = str(canonical.get("queue") or "").strip().upper()
+            if canonical_queue == "NEEDS_REVIEW":
+                # Operator review and remote publication are separate gates.
+                # A completed destination preflight may identify an execution
+                # blocker (for example, unverified image redistribution
+                # rights) while the prepared draft is still ready for operator
+                # review. Keep the blocker on the destination preflight record
+                # and do not strand the draft in the generic attention queue.
                 listing.needs_review = True
                 listing.processing_state = "complete"
                 listing.processing_stage = "completed"
                 listing.processing_blocking_reason = None
                 listing.processing_error_stage = None
+            elif canonical_queue == "READY":
+                # A background refresh must not demote an already-approved
+                # listing simply because this refresh is not itself a publish
+                # operation.
+                listing.needs_review = False
+                listing.processing_state = "complete"
+                listing.processing_stage = "completed"
+                listing.processing_blocking_reason = None
+                listing.processing_error_stage = None
+            elif canonical_queue == "PROCESSING":
+                # The preflight finished, but independent enrichment work is
+                # still active. Leave its durable processing state untouched.
+                listing.needs_review = False
             else:
                 listing.needs_review = False
                 issues = preflight.get("blockers") or canonical.get("blocking_reasons") or []
