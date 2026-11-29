@@ -1476,6 +1476,71 @@ def test_ebay_image_requirement_is_destination_specific(db_session, monkeypatch)
     assert "EBAY_IMAGES_MISSING" not in {issue["code"] for issue in result["preparation_blockers"]}
 
 
+@pytest.mark.parametrize(
+    ("price", "expected_policy", "buyer_pays", "expected_charge"),
+    [
+        (19.99, "268025029013", True, 8.0),
+        (39.99, "268025032013", False, 0.0),
+    ],
+)
+def test_missing_ebay_image_does_not_hide_verified_price_tier_shipping_policy(
+    db_session, monkeypatch, price, expected_policy, buyer_pays, expected_charge,
+):
+    user, listing = _seed_user_and_listing(db_session, title="Vine item without eligible photo")
+    policies = [
+        {
+            "id": "268025029013", "name": "PosterPro USPS Ground Advantage $8 buyer pays",
+            "marketplace_id": "EBAY_US", "handling_time": {"value": 4, "unit": "DAY"},
+            "shipping_options": [{"option_type": "DOMESTIC", "cost_type": "FLAT_RATE", "shipping_services": [{
+                "carrier": "USPS", "service": "USPSParcel", "free_shipping": False,
+                "shipping_cost": {"value": "8.00"},
+            }]}],
+        },
+        {
+            "id": "268025032013", "name": "PosterPro USPS Ground Advantage Free",
+            "marketplace_id": "EBAY_US", "handling_time": {"value": 4, "unit": "DAY"},
+            "shipping_options": [{"option_type": "DOMESTIC", "cost_type": "FLAT_RATE", "shipping_services": [{
+                "carrier": "USPS", "service": "USPSParcel", "free_shipping": True,
+                "shipping_cost": {"value": "0.00"},
+            }]}],
+        },
+    ]
+    user_settings = dict(user.settings_json)
+    user_settings["ebay_marketplace_policy_settings"] = {
+        **user_settings["ebay_marketplace_policy_settings"],
+        "under_25_fulfillment_policy_id": "268025029013",
+        "free_shipping_fulfillment_policy_id": "268025032013",
+        "policy_candidates": {"fulfillment": policies},
+        "handling_time_days": 4,
+        "buyer_paid_flat_amount": 8.0,
+    }
+    user.settings_json = user_settings
+    listing.listing_price = price
+    listing.image_urls = []
+    listing.listing_images = []
+    db_session.add_all([user, listing])
+    db_session.commit()
+
+    async def missing_image_plan(*_args, **_kwargs):
+        raise RuntimeError("Listing has no images to send to eBay")
+
+    monkeypatch.setattr("app.services.marketplace_preflight.build_ebay_publish_plan", missing_image_plan)
+    service = MarketplacePreflightService()
+    result = service.preflight_listing(db_session, listing, "ebay")
+
+    assert "EBAY_IMAGES_MISSING" in {issue["code"] for issue in result["blockers"]}
+    assert "EBAY_FULFILLMENT_POLICY_MISSING" not in {issue["code"] for issue in result["blockers"]}
+    assert result["policy_summary"]["fulfillment_policy_id"] == expected_policy
+    assert result["policy_summary"]["fulfillment_policy_validation"]["valid"] is True
+    assert result["policy_summary"]["fulfillment_policy_validation"]["buyer_pays_shipping"] is buyer_pays
+    assert result["policy_summary"]["fulfillment_policy_validation"]["services"][0]["charge"] == expected_charge
+
+    service.cache_preflight_summary(db_session, listing, result)
+    persisted = listing.marketplace_data["marketplace_preflight"]["by_marketplace"]["ebay"]
+    assert persisted["policy_summary"]["fulfillment_policy_id"] == expected_policy
+    assert persisted["policy_summary"]["fulfillment_policy_validation"]["valid"] is True
+
+
 def test_marketplace_error_translation_normalizes_common_failures():
     ebay_error = translate_marketplace_error("ebay", '{"message":"Invalid access token"}')
     facebook_error = translate_marketplace_error("facebook", "Browser not connected for assisted publish")

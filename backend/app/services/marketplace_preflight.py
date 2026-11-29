@@ -1015,7 +1015,71 @@ class MarketplacePreflightService:
                     fix_hint="Acquire an eligible image or confirm redistribution rights and approve a verified exact-product image.",
                     retryable=True,
                 )
-                return {"blockers": [image_issue], "warnings": [], "payload_preview": {}, "policy_summary": {}, "category_summary": {}}
+                # Image readiness and seller-policy readiness are independent.
+                # The publish-plan builder can stop before it returns its policy
+                # summary when media is missing; do not let that valid image
+                # blocker make an already verified shipping setup look absent.
+                try:
+                    from app.services.ebay_service import (
+                        _listing_ebay_policy_settings,
+                        validate_cached_ebay_fulfillment_policy,
+                    )
+
+                    policy_settings = _listing_ebay_policy_settings(db, listing)
+                    policy_validation = validate_cached_ebay_fulfillment_policy(
+                        policy_settings,
+                        sale_price=_ebay_effective_price(listing),
+                        shipping_profile=listing.shipping_profile,
+                    )
+                    missing_policy_fields = [
+                        key for key in (
+                            "payment_policy_id", "fulfillment_policy_id",
+                            "return_policy_id", "merchant_location_key",
+                        ) if not str(policy_settings.get(key) or "").strip()
+                    ]
+                    policy_summary = {
+                        "payment_policy_id": policy_settings.get("payment_policy_id") or "",
+                        "fulfillment_policy_id": policy_settings.get("fulfillment_policy_id") or "",
+                        "return_policy_id": policy_settings.get("return_policy_id") or "",
+                        "merchant_location_key": policy_settings.get("merchant_location_key") or "",
+                        "shipping_service_code": policy_settings.get("shipping_service_code") or "",
+                        "handling_time_days": policy_settings.get("handling_time_days", 4),
+                        "policy_ids_available": not missing_policy_fields,
+                        "missing_fields": missing_policy_fields,
+                        "fulfillment_policy_validation": policy_validation,
+                    }
+                    policy_blockers = []
+                    if not policy_validation.get("valid"):
+                        policy_blockers.append(_issue(
+                            str(policy_validation.get("code") or "EBAY_FULFILLMENT_POLICY_INVALID"),
+                            str(policy_validation.get("message") or "A valid eBay fulfillment policy is required."),
+                            field="settings.ebay_marketplace_policy_settings.fulfillment_policy_id",
+                            fix_hint="Select or sync a valid EBAY_US fulfillment policy with the required buyer/seller shipping terms.",
+                        ))
+                    policy_blockers.extend(
+                        _issue(
+                            code,
+                            f"eBay {label} is missing.",
+                            field=f"settings.ebay_marketplace_policy_settings.{key}",
+                            fix_hint=f"Save a valid eBay {label} in Settings or sync it from eBay.",
+                        )
+                        for key, label, code in (
+                            ("payment_policy_id", "payment policy", "EBAY_PAYMENT_POLICY_MISSING"),
+                            ("return_policy_id", "return policy", "EBAY_RETURN_POLICY_MISSING"),
+                            ("merchant_location_key", "merchant location key", "EBAY_MERCHANT_LOCATION_MISSING"),
+                        ) if key in missing_policy_fields
+                    )
+                    return {
+                        "blockers": [*policy_blockers, image_issue],
+                        "warnings": [],
+                        "payload_preview": {},
+                        "policy_summary": policy_summary,
+                        "category_summary": {},
+                    }
+                except Exception:
+                    # Preserve the concrete image failure even if corrupted or
+                    # unavailable account settings prevent a policy summary.
+                    return {"blockers": [image_issue], "warnings": [], "payload_preview": {}, "policy_summary": {}, "category_summary": {}}
             return {
                 "blockers": [] if retryable_warning else [translated],
                 "warnings": [translated] if retryable_warning else [],
