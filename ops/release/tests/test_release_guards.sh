@@ -64,6 +64,10 @@ echo "pytest evidence guard accepts timed summaries and rejects failures"
 # Exercise the positive eligibility/ancestry/activation path without touching
 # system services or production routing. The fake commands only report success.
 mkdir -p "$release_root/known-good" "$release_root/eligible" "$tmp_root/fake-bin"
+for runtime_release in known-good eligible; do
+  mkdir -p "$release_root/$runtime_release/backend-venv/bin"
+  printf '#!%s/backend-venv/bin/python\n' "$release_root/$runtime_release" > "$release_root/$runtime_release/backend-venv/bin/celery"
+done
 git -C "$tmp_root" init -q -b main release-test-repo
 git -C "$tmp_root/release-test-repo" config user.name "PosterPro release test"
 git -C "$tmp_root/release-test-repo" config user.email "release-test@example.invalid"
@@ -141,6 +145,33 @@ if [[ "$(cat "$tmp_root/curl-count")" -ne 3 ]]; then
 fi
 echo "eligible candidate guard path passed with mocked service restart and public health checks"
 
+mkdir -p "$release_root/wrong-runtime/backend-venv/bin"
+printf '#!/opt/apps/posterpro/releases/expired/backend-venv/bin/python\n' > "$release_root/wrong-runtime/backend-venv/bin/celery"
+cat > "$release_root/wrong-runtime/release.json" <<JSON
+{
+  "release_id": "wrong-runtime",
+  "artifact_kind": "production_release",
+  "production_eligible": true,
+  "requires_operator_approval": false,
+  "canonical_branch": "main",
+  "git_commit": "$eligible_commit",
+  "built_at_utc": "2026-11-10T22:30:00Z"
+}
+JSON
+(cd "$release_root/wrong-runtime" && sha256sum backend-venv/bin/celery release.json > SHA256SUMS)
+before_wrong_runtime="$(readlink -f "$tmp_root/active")"
+set +e
+POSTERPRO_RELEASE_ROOT="$release_root" POSTERPRO_ACTIVE_RELEASE_LINK="$tmp_root/active" \
+POSTERPRO_DEPLOY_LOCK="$tmp_root/deploy.lock" POSTERPRO_CANONICAL_REPO="$tmp_root/release-test-repo" \
+"$repo_root/ops/release/activate_release.sh" "$release_root/wrong-runtime" >/dev/null 2>&1
+wrong_runtime_status=$?
+set -e
+if [[ "$wrong_runtime_status" -eq 0 || "$(readlink -f "$tmp_root/active")" != "$before_wrong_runtime" ]]; then
+  echo "Release activation accepted an external/expired virtualenv shebang." >&2
+  exit 1
+fi
+echo "release activation rejects runtime scripts anchored outside the candidate"
+
 # The release builder and deployed manifests have used both compact UTC and
 # RFC3339 UTC timestamps. Compare parsed instants, not lexical strings.
 python3 - "$release_root/known-good/release.json" "$release_root/eligible/release.json" <<'PY'
@@ -152,6 +183,8 @@ PY
 echo "mixed timestamp formats accepted in chronological order"
 
 mkdir -p "$release_root/stale"
+mkdir -p "$release_root/stale/backend-venv/bin"
+printf '#!%s/backend-venv/bin/python\n' "$release_root/stale" > "$release_root/stale/backend-venv/bin/celery"
 cat > "$release_root/stale/release.json" <<JSON
 {
   "release_id": "stale",
@@ -175,6 +208,8 @@ echo "mixed timestamp formats correctly reject chronologically stale candidates"
 
 # An unhealthy candidate must roll back after exhausting startup retries.
 mkdir -p "$release_root/unhealthy"
+mkdir -p "$release_root/unhealthy/backend-venv/bin"
+printf '#!%s/backend-venv/bin/python\n' "$release_root/unhealthy" > "$release_root/unhealthy/backend-venv/bin/celery"
 cat > "$release_root/unhealthy/release.json" <<JSON
 {
   "release_id": "unhealthy",

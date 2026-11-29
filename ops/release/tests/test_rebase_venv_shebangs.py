@@ -22,6 +22,10 @@ class RebaseVenvShebangsTests(unittest.TestCase):
             script.write_bytes(
                 f"#!{source}/bin/python\nprint('{source}')\n".encode()
             )
+            legacy = target / "bin" / "uvicorn"
+            legacy.write_text(
+                "#!/opt/apps/posterpro/releases/older-candidate/backend-venv/bin/python\n"
+            )
             other = target / "bin" / "plain-data"
             other.write_text(f"{source}/bin/python\n")
             linked = target / "bin" / "python"
@@ -30,9 +34,10 @@ class RebaseVenvShebangsTests(unittest.TestCase):
             changed = MODULE.rebase(source, target)
 
             content = script.read_text()
-            self.assertEqual(changed, 1)
+            self.assertEqual(changed, 2)
             self.assertTrue(content.splitlines()[0].startswith(f"#!{target}/bin/python"))
             self.assertIn(f"print('{source}')", content)
+            self.assertEqual(legacy.read_text(), f"#!{target}/bin/python\n")
             self.assertEqual(other.read_text(), f"{source}/bin/python\n")
             self.assertTrue(linked.is_symlink())
 

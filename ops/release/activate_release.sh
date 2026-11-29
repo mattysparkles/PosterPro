@@ -38,6 +38,22 @@ then :; else
   echo "Candidate is not an approved production_release artifact." >&2
   exit 3
 fi
+python3 - "$candidate/backend-venv" <<'PY'
+import pathlib, sys
+venv = pathlib.Path(sys.argv[1]).resolve()
+if not (venv / "bin").is_dir():
+    raise SystemExit("Production release is missing its backend runtime layout.")
+expected = ("#!" + str(venv) + "/bin/python").encode()
+for script in (venv / "bin").iterdir():
+    if not script.is_file() or script.is_symlink():
+        continue
+    try:
+        first = script.open("rb").readline().rstrip(b"\r\n")
+    except OSError:
+        continue
+    if first.startswith(b"#!") and b"/backend-venv/bin/python" in first and not first.startswith(expected):
+        raise SystemExit(f"Release console script references another runtime: {script.name}")
+PY
 if [[ -z "$active_link" || ! -L "$active_link" ]]; then
   echo "Current production uses direct service working directories; no validated atomic release symlink is configured." >&2
   exit 2

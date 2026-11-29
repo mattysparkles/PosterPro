@@ -34,6 +34,21 @@ checks = {
     "frontend_node_dependencies_exist": (root / "frontend-runtime/node_modules/next/package.json").is_file(),
     "backend_test_manifest_exists": (root / "backend-tests.txt").is_file(),
 }
+expected_venv = str((root / "backend-venv").resolve())
+bad_venv_shebangs = []
+for script in (root / "backend-venv/bin").iterdir():
+    if not script.is_file() or script.is_symlink():
+        continue
+    try:
+        first_line = script.open("rb").readline().rstrip(b"\r\n")
+    except OSError:
+        continue
+    if first_line.startswith(b"#!") and b"/backend-venv/bin/python" in first_line:
+        if not first_line.startswith(("#!" + expected_venv + "/bin/python").encode()):
+            bad_venv_shebangs.append(script.name)
+checks["backend_console_scripts_use_this_release_venv"] = not bad_venv_shebangs
+if bad_venv_shebangs:
+    print(f"FAIL stale virtualenv interpreter paths: {bad_venv_shebangs[:10]}")
 lock = source / "backend/runtime-requirements.lock"
 node_lock = source / "frontend/package-lock.json"
 if lock.is_file():

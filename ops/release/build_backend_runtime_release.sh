@@ -44,29 +44,12 @@ git archive --format=tar "$commit" | tar -xf - -C "$release_dir/source"
 source_root="$release_dir/source"
 cp -a --reflink=auto "$base_release/backend-venv" "$release_dir/backend-venv"
 cp -a --reflink=auto "$base_release/frontend-runtime" "$release_dir/frontend-runtime"
-# Copied virtualenv console scripts contain an absolute shebang from the
-# original release. Rewrite only that prefix so the new immutable release no
-# longer depends on the old release directory remaining present.
-python3 - "$base_release/backend-venv" "$release_dir/backend-venv" <<'PY'
-import pathlib, sys
-old = str(pathlib.Path(sys.argv[1]))
-new = str(pathlib.Path(sys.argv[2]))
-for path in (pathlib.Path(sys.argv[2]) / "bin").iterdir():
-    if not path.is_file() or path.is_symlink():
-        continue
-    try:
-        data = path.read_bytes()
-    except OSError:
-        continue
-    if data.startswith(b"#!") and old.encode() in data.splitlines()[0]:
-        path.write_bytes(data.replace(old.encode(), new.encode(), 1))
-PY
+# Copied virtualenv console scripts contain absolute interpreter paths. Rebase
+# any old release path so this immutable release is self-contained.
+python3 "$source_root/ops/release/rebase_venv_shebangs.py" "$base_release/backend-venv" "$release_dir/backend-venv"
 
 export PYTHONPATH="$source_root/backend"
 "$release_dir/backend-venv/bin/python" -m compileall -q "$source_root/backend/app" "$source_root/backend/scripts"
-(cd "$source_root/backend" && PYTHONPATH="$source_root/backend" "$pytest_runner" -q -p no:cacheprovider tests) > "$release_dir/backend-tests.txt" 2>&1 || { cat "$release_dir/backend-tests.txt"; exit 4; }
-PYTHONPATH="$source_root/bridge" "$pytest_runner" -q -p no:cacheprovider "$source_root/bridge/tests" >> "$release_dir/backend-tests.txt" 2>&1 || { cat "$release_dir/backend-tests.txt"; exit 4; }
-cp "$release_dir/backend-tests.txt" "$release_dir/test-results/backend-bridge.txt"
 
 python_version="$("$release_dir/backend-venv/bin/python" -c 'import platform; print(platform.python_version())')"
 node_version="$(node -p 'process.versions.node')"
@@ -78,6 +61,40 @@ python_lock_sha="$(sha256sum "$source_root/backend/runtime-requirements.lock" | 
 node_lock_sha="$(sha256sum "$source_root/frontend/package-lock.json" | awk '{print $1}')"
 feature_sha="$(sha256sum "$source_root/ops/FEATURE_MANIFEST.csv" | awk '{print $1}')"
 backend_bridge_sha="$("$source_root/ops/release/source_tree_fingerprint.py" "$source_root" backend/app backend/tests backend/migrations backend/runtime-requirements.lock backend/runtime-python-version.txt bridge)"
+reused_test_commit=""
+evidence_release="${POSTERPRO_REUSE_TEST_EVIDENCE_FROM:-}"
+if [[ -n "$evidence_release" ]]; then
+  [[ -f "$evidence_release/release.json" && -f "$evidence_release/backend-tests.txt" && -f "$evidence_release/SHA256SUMS" ]] || { echo "Reusable test evidence release is incomplete." >&2; exit 4; }
+  (cd "$evidence_release" && sha256sum -c SHA256SUMS >/dev/null) || { echo "Reusable test evidence checksum validation failed." >&2; exit 4; }
+  python3 - "$evidence_release/release.json" "$backend_bridge_sha" "$python_lock_sha" "$node_lock_sha" "$python_version" "$node_version" <<'PY'
+import json,sys
+m=json.load(open(sys.argv[1]))
+expected={"backend_bridge_source_sha256":sys.argv[2],"python_lock_sha256":sys.argv[3],"node_lock_sha256":sys.argv[4],"python_version":sys.argv[5],"node_version":sys.argv[6]}
+for key,value in expected.items():
+    if m.get(key) != value:
+        raise SystemExit(f"Reusable test evidence does not match candidate input: {key}")
+PY
+  "$source_root/ops/release/verify_backend_test_evidence.py" "$evidence_release/backend-tests.txt"
+  cp "$evidence_release/backend-tests.txt" "$release_dir/backend-tests.txt"
+  reused_test_commit="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["git_commit"])' "$evidence_release/release.json")"
+  cat > "$release_dir/test-results/reuse-evidence.json" <<EOF
+{
+  "backend_bridge_tests_ran_for_candidate": false,
+  "tests_reused_from_commit": "$reused_test_commit",
+  "tested_source_sha256": "$backend_bridge_sha",
+  "python_lock_sha256": "$python_lock_sha",
+  "node_lock_sha256": "$node_lock_sha",
+  "python_version": "$python_version",
+  "node_version": "$node_version",
+  "source_artifact_sha256sums_sha256": "$(sha256sum "$evidence_release/SHA256SUMS" | awk '{print $1}')",
+  "test_output_sha256": "$(sha256sum "$evidence_release/backend-tests.txt" | awk '{print $1}')"
+}
+EOF
+else
+  (cd "$source_root/backend" && PYTHONPATH="$source_root/backend" "$pytest_runner" -q -p no:cacheprovider tests) > "$release_dir/backend-tests.txt" 2>&1 || { cat "$release_dir/backend-tests.txt"; exit 4; }
+  PYTHONPATH="$source_root/bridge" "$pytest_runner" -q -p no:cacheprovider "$source_root/bridge/tests" >> "$release_dir/backend-tests.txt" 2>&1 || { cat "$release_dir/backend-tests.txt"; exit 4; }
+fi
+cp "$release_dir/backend-tests.txt" "$release_dir/test-results/backend-bridge.txt"
 frontend_build_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("frontend_build_id",""))' "$base_release/release.json")"
 schema_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("database_schema_version",""))' "$base_release/release.json")"
 migration_plan="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("migration_plan",""))' "$base_release/release.json")"
@@ -91,7 +108,7 @@ manifest={
   "frontend_source_commit":"$commit", "frontend_build_id":"$frontend_build_id",
   "python_version":"$python_version", "node_version":"$node_version",
   "python_lock_sha256":"$python_lock_sha", "node_lock_sha256":"$node_lock_sha",
-  "backend_bridge_source_sha256":"$backend_bridge_sha", "backend_test_evidence_reused_from":None,
+  "backend_bridge_source_sha256":"$backend_bridge_sha", "backend_test_evidence_reused_from":"$reused_test_commit",
   "database_schema_version":"$schema_version", "feature_manifest_sha256":"$feature_sha",
   "migration_plan":"$migration_plan", "built_at_utc":"$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "requires_operator_approval":True, "persistent_storage_root":"/mnt/posterprodata/app",
