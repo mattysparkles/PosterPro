@@ -83,6 +83,11 @@ promoted="$release_root/$release_id"
 if [[ -e "$promoted" ]]; then echo "Release identity already exists: $release_id" >&2; exit 3; fi
 cp -a --reflink=auto "$candidate" "$promoted"
 chmod -R u+w "$promoted"
+# Runtime candidates have console-script shebangs anchored to their own
+# backend-venv path. Rebase the promoted copy before checksumming it so the
+# production release remains runnable after candidate retention removes the
+# temporary candidate directory.
+python3 "$canonical_repo/ops/release/rebase_venv_shebangs.py" "$candidate/backend-venv" "$promoted/backend-venv"
 python3 - "$candidate" "$promoted" "$release_id" <<'PY'
 import datetime, hashlib, json, pathlib, sys
 candidate, promoted = map(pathlib.Path, sys.argv[1:3]); release_id=sys.argv[3]
