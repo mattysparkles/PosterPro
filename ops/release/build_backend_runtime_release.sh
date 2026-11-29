@@ -74,7 +74,7 @@ for key,value in expected.items():
     if m.get(key) != value:
         raise SystemExit(f"Reusable test evidence does not match candidate input: {key}")
 PY
-  "$source_root/ops/release/verify_backend_test_evidence.py" "$evidence_release/backend-tests.txt"
+  python3 "$source_root/ops/release/verify_backend_test_evidence.py" "$evidence_release/backend-tests.txt"
   cp "$evidence_release/backend-tests.txt" "$release_dir/backend-tests.txt"
   reused_test_commit="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["git_commit"])' "$evidence_release/release.json")"
   cat > "$release_dir/test-results/reuse-evidence.json" <<EOF
