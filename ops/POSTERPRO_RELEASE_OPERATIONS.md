@@ -144,3 +144,16 @@ and validation only.
 - Activation remains blocked until full backend failures are resolved or
   specifically dispositioned with evidence, the immutable runtime is built from
   a clean exact commit, and the common service transition/rollback is rehearsed.
+
+## 2026-11-29 — Marketplace preflight queue isolation
+
+- Destination preflight tasks run on the dedicated `posterpro-preflight`
+  queue and `posterpro-preflight-worker.service`; listing enrichment remains
+  on `posterpro-inventory`. Both queues use durable per-listing fingerprints
+  and the PostgreSQL advisory lock in the preflight task.
+- Pending jobs created before this queue split are safely redelivered with the
+  same task ID to the new queue. Duplicate delivery is harmless because the
+  database job fingerprint and advisory lock guard completion.
+- The production worker activation exposed that the single inventory worker
+  was repeatedly occupied by legacy `resume_incomplete_listings` work. Keep
+  the queues separate so those jobs cannot starve destination checks.

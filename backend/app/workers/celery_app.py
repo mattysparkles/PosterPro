@@ -52,7 +52,7 @@ celery_app.conf.update(
         # pipeline or make its progress depend on an operator session.
         "resume_incomplete_listings": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 8},
         "reevaluate_legacy_recovery_attention": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 7},
-        "refresh_listing_marketplace_preflight": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 8},
+        "refresh_listing_marketplace_preflight": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 8},
         "*": {"queue": "posterpro", "routing_key": "posterpro"},
     },
     imports=("app.workers.tasks",),

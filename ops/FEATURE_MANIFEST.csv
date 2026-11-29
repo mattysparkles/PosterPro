@@ -9,3 +9,4 @@ APP-007,"Shelf Census","Physical item confirmation, persistent shelf sessions, i
 APP-008,"Product labels","58 x 40 mm thermal label templates, QR and Code 128 identity, browser printing, and optional local agent transport"
 APP-009,"Browser extension","Paired browser collector, marketplace assistance, and authenticated job transport"
 APP-010,"Operations","Immutable releases, migration preflight, health checks, deployment locking, and rollback"
+APP-011,"Automatic marketplace preflight","Payload-hash-aware destination checks run in an isolated durable queue so enrichment backlog cannot starve approval readiness"

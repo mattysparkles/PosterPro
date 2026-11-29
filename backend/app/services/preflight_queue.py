@@ -10,6 +10,7 @@ from app.services.marketplace_field_mapper import build_marketplace_payload
 from app.services.marketplace_preflight import compute_payload_hash
 
 PREFLIGHT_QUEUE_TTL = timedelta(hours=24)
+PREFLIGHT_WORKER_QUEUE = "posterpro-preflight"
 
 
 def publication_payload_hash(listing: Listing, marketplace: str) -> str | None:
@@ -47,7 +48,14 @@ def queue_listing_marketplace_preflight(listing_id: int, marketplace: str, *, re
         state = data.get("marketplace_preflight_jobs") if isinstance(data.get("marketplace_preflight_jobs"), dict) else {}
         jobs = dict(state.get("by_marketplace") or {}) if isinstance(state.get("by_marketplace"), dict) else {}
         previous = jobs.get(market) if isinstance(jobs.get(market), dict) else {}
-        if previous.get("fingerprint") == fingerprint and previous.get("status") in {"queued", "running"}:
+        task_id = f"preflight-{int(listing_id)}-{market}-{fingerprint[:24]}"
+        if previous.get("fingerprint") == fingerprint and previous.get("status") == "running":
+            return {"queued": False, "status": previous.get("status"), "deduplicated": True}
+        if (
+            previous.get("fingerprint") == fingerprint
+            and previous.get("status") == "queued"
+            and previous.get("queue") == PREFLIGHT_WORKER_QUEUE
+        ):
             return {"queued": False, "status": previous.get("status"), "deduplicated": True}
         cached_root = data.get("marketplace_preflight") if isinstance(data.get("marketplace_preflight"), dict) else {}
         cached_rows = cached_root.get("by_marketplace") if isinstance(cached_root.get("by_marketplace"), dict) else {}
@@ -72,6 +80,7 @@ def queue_listing_marketplace_preflight(listing_id: int, marketplace: str, *, re
             "status": "queued", "fingerprint": fingerprint,
             "reason": str(reason or "publication_inputs_changed")[:120],
             "queued_at": now, "attempts": int(previous.get("attempts") or 0),
+            "queue": PREFLIGHT_WORKER_QUEUE,
         }
         data["marketplace_preflight_jobs"] = {**state, "by_marketplace": jobs}
         listing.marketplace_data = data
@@ -84,8 +93,11 @@ def queue_listing_marketplace_preflight(listing_id: int, marketplace: str, *, re
         refresh_listing_marketplace_preflight_task.apply_async(
             args=[int(listing_id), market, fingerprint],
             kwargs={"reason": str(reason or "publication_inputs_changed")[:120]},
-            queue="posterpro-inventory",
-            task_id=f"preflight-{int(listing_id)}-{market}-{fingerprint[:24]}",
+            # Destination checks can require account/network round-trips. Keep
+            # them off the inventory enrichment queue so recurring recovery
+            # work cannot starve review preflights on a single worker.
+            queue=PREFLIGHT_WORKER_QUEUE,
+            task_id=task_id,
         )
         return {"queued": True, "status": "queued", "fingerprint": fingerprint}
     except Exception as exc:

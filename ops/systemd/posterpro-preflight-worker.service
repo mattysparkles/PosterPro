@@ -1,0 +1,19 @@
+[Unit]
+Description=PosterPro Destination Preflight Worker
+After=network.target postgresql.service redis-server.service opt-apps-posterpro.mount
+BindsTo=opt-apps-posterpro.mount
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/apps/posterpro/current/source/backend
+EnvironmentFile=/opt/apps/posterpro/repo/backend/.env
+EnvironmentFile=/opt/apps/posterpro/current/release.env
+Environment=PYTHONPATH=/opt/apps/posterpro/current/source/backend
+ExecStartPre=/mnt/posterprodata/migration-reports/controllers/posterpro-volume-guard
+ExecStart=/opt/apps/posterpro/current/backend-venv/bin/celery -A app.workers.celery_app.celery_app worker -n posterpro-preflight@%%h -Q posterpro-preflight --loglevel=info --concurrency=1 --prefetch-multiplier=1 --max-tasks-per-child=50
+Restart=always
+RestartSec=5
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
