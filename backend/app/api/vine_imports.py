@@ -19,7 +19,7 @@ from app.core.database import get_db
 from app.models.models import Image, Listing, VineImageRecoveryJob, VineImportBatch, VineImportItem, User
 from app.services.process_notifications import create_process_notification
 from app.services.vine_import_service import VineImportService
-from app.services.vine_image_recovery import serialize_job
+from app.services.vine_image_recovery import candidate_media_identity, serialize_job
 from app.workers.tasks import build_vine_batch_drafts_task, repair_recent_vine_images_task
 
 router = APIRouter(prefix="/imports/vine", tags=["vine-imports"])
@@ -38,7 +38,48 @@ def list_vine_image_recovery_jobs(
     if status:
         query = query.where(VineImageRecoveryJob.status == status)
     jobs = db.execute(query.order_by(VineImageRecoveryJob.updated_at.desc()).limit(250)).scalars().all()
-    return [serialize_job(job) for job in jobs]
+    # Candidate rows are durable review evidence, but older queue entries may
+    # point at media discovered for a neighboring ASIN. Enrich in one bounded
+    # query so the UI can distinguish those candidates before offering attach.
+    candidate_ids = set()
+    for job in jobs:
+        for candidate in job.candidates_json or []:
+            if not isinstance(candidate, dict) or candidate.get("image_id") is None:
+                continue
+            try:
+                candidate_id = int(candidate["image_id"])
+            except (TypeError, ValueError):
+                continue
+            if candidate_id > 0:
+                candidate_ids.add(candidate_id)
+    candidate_media = {}
+    if candidate_ids:
+        candidate_media = {
+            image.id: image
+            for image in db.execute(
+                select(Image).where(
+                    Image.user_id == current_user.id,
+                    Image.id.in_(candidate_ids),
+                )
+            ).scalars().all()
+        }
+    serialized = []
+    for job in jobs:
+        payload = serialize_job(job)
+        candidates = []
+        for raw_candidate in payload["candidates"]:
+            candidate = dict(raw_candidate) if isinstance(raw_candidate, dict) else {}
+            image_id = candidate.get("image_id")
+            try:
+                candidate_id = int(image_id) if image_id is not None else None
+            except (TypeError, ValueError):
+                candidate_id = None
+            image = candidate_media.get(candidate_id) if candidate_id else None
+            candidate["media_identity"] = candidate_media_identity(job, candidate, image)
+            candidates.append(candidate)
+        payload["candidates"] = candidates
+        serialized.append(payload)
+    return serialized
 
 
 @router.post("/image-recovery-jobs/{job_id}/retry")
@@ -80,26 +121,33 @@ def attach_vine_image_recovery_candidate(
     listing = db.execute(select(Listing).where(Listing.id == job.listing_id, Listing.user_id == current_user.id, Listing.source_type == "amazon_vine")).scalar_one_or_none()
     if not listing:
         raise HTTPException(status_code=404, detail="Vine listing not found")
+    listing_metadata = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
+    listing_asin = str(listing_metadata.get("asin") or listing_metadata.get("amazon_match_asin") or "").strip().upper()
+    if listing_asin != job.asin.upper():
+        raise HTTPException(status_code=409, detail="Recovery ASIN does not match the linked Vine listing")
     candidate = dict(job.candidates_json[candidate_index])
+    if candidate.get("operator_state") == "rejected":
+        raise HTTPException(status_code=409, detail="Candidate was rejected and cannot be attached")
     image = db.execute(select(Image).where(Image.id == candidate.get("image_id"), Image.user_id == current_user.id)).scalar_one_or_none()
-    if not image or str((image.image_metadata or {}).get("asin") or "").upper() != job.asin:
-        raise HTTPException(status_code=409, detail="Candidate media identity did not match this recovery job")
+    identity = candidate_media_identity(job, candidate, image)
+    if not identity["attachable_for_review"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Candidate evidence does not safely match this recovery job; review its ASIN, source URL, and content hash.",
+        )
     images = [dict(row) for row in (listing.listing_images or []) if isinstance(row, dict)]
     public_path = candidate.get("storage_path") or image.local_path
     if not any(row.get("storage_path") == public_path for row in images):
         images.append({
             "storage_path": public_path, "source_url": image.source_url,
-            "source_page_url": job.page_evidence_json.get("source_url") if isinstance(job.page_evidence_json, dict) else None,
+            "source_page_url": candidate.get("source_page_url") or (job.page_evidence_json.get("source_url") if isinstance(job.page_evidence_json, dict) else None),
             "source_platform": "amazon", "role": "gallery", "operator_state": "suggested",
             "is_reference": True, "display_order": len(images),
             "metadata": {
                 "source": "amazon_vine_browser_gallery_candidate", "asin": job.asin,
-                "identity_state": (image.image_metadata or {}).get(
-                    "identity_state",
-                    "asin_verified_variant_unverified" if str((image.image_metadata or {}).get("asin") or "").upper() == job.asin.upper() else "identity_unverified",
-                ),
-                "identity_method": (image.image_metadata or {}).get("identity_method", "unknown"),
-                "source_page_asin": (image.image_metadata or {}).get("source_page_asin"),
+                "identity_state": identity.get("identity_state"),
+                "identity_method": identity.get("identity_method") or "unknown",
+                "source_page_asin": identity.get("page_asin"),
                 "rights_state": "unverified",
                 "operator_review_required": True,
             },
