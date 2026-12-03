@@ -19,10 +19,15 @@ celery_app.conf.update(
     task_queue_max_priority=10,
     task_default_priority=5,
     task_routes={
-        "drain_intake_provider_media": {"queue": "posterpro", "routing_key": "posterpro", "priority": 9},
-        "queue_due_intake_syncs": {"queue": "posterpro", "routing_key": "posterpro", "priority": 9},
-        "process_intake_reconciliation_jobs": {"queue": "posterpro", "routing_key": "posterpro", "priority": 9},
-        "reconcile_retroactive_intake_boundaries": {"queue": "posterpro", "routing_key": "posterpro", "priority": 9},
+        # The mutable-production topology has no generic `posterpro` consumer.
+        # Keep the scheduler light on the existing preflight consumer and send
+        # the actual media scan/reconciliation to the bounded inventory worker.
+        # This avoids silently stranding Google Photos intake on the default
+        # queue while preserving one-at-a-time processing.
+        "queue_due_intake_syncs": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 3},
+        "drain_intake_provider_media": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 4},
+        "process_intake_reconciliation_jobs": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 4},
+        "reconcile_retroactive_intake_boundaries": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 4},
         "resume_vine_processing": {"queue": "posterpro", "routing_key": "posterpro", "priority": 1},
         # Vine report draft generation is a bounded, non-publishing workflow.
         # Keep it isolated so a stopped generic worker cannot strand uploads,

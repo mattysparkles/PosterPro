@@ -17,3 +17,14 @@ def test_generic_work_stays_off_the_scoped_publish_queue():
     routes = celery_app.conf.task_routes
     assert routes["resume_incomplete_listings"]["queue"] == "posterpro-inventory"
     assert routes["*"]["queue"] == "posterpro"
+
+
+def test_intake_tasks_route_to_consumed_queues_not_unserved_default():
+    routes = celery_app.conf.task_routes
+    assert routes["queue_due_intake_syncs"]["queue"] == "posterpro-preflight"
+    for task_name in (
+        "drain_intake_provider_media",
+        "process_intake_reconciliation_jobs",
+        "reconcile_retroactive_intake_boundaries",
+    ):
+        assert routes[task_name]["queue"] == "posterpro-inventory"
