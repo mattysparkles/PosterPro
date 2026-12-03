@@ -281,8 +281,23 @@ def test_vine_recovery_staging_batch_enqueues_twenty_prime_placeholders_without_
     assert all(listing.ebay_listing_id is None and listing.status == ListingStatus.draft for listing in listings)
 
 
-def test_image_recovery_candidate_requires_operator_attach_and_remains_pending_reference(db_session):
+def _write_recovery_test_image(tmp_path, monkeypatch, name):
+    from hashlib import sha256
+    from io import BytesIO
+    from PIL import Image as PILImage
+    from app.services.vine_image_recovery import settings as recovery_settings
+
+    monkeypatch.setattr(recovery_settings, "storage_root", str(tmp_path))
+    path = tmp_path / name
+    PILImage.new("RGB", (500, 500), (31, 67, 103)).save(path, format="JPEG")
+    return path, sha256(path.read_bytes()).hexdigest()
+
+
+def test_image_recovery_candidate_requires_operator_attach_and_remains_pending_reference(db_session, tmp_path, monkeypatch):
     from app.api.vine_imports import attach_vine_image_recovery_candidate
+    path, digest = _write_recovery_test_image(tmp_path, monkeypatch, "candidate.jpg")
+    queued = []
+    monkeypatch.setattr("app.api.vine_imports.queue_listing_marketplace_preflight", lambda listing_id, marketplace, **kwargs: queued.append((listing_id, marketplace)) or {"queued": True, "status": "queued"})
     user = User(email=f"vine-review-candidate-{uuid4()}@example.com", role="owner", is_admin=True)
     db_session.add(user)
     db_session.flush()
@@ -290,10 +305,10 @@ def test_image_recovery_candidate_requires_operator_attach_and_remains_pending_r
                       source_metadata={"asin": "B000000001"}, image_urls=[], listing_images=[])
     db_session.add(listing)
     db_session.flush()
-    asset = Image(user_id=user.id, source_url=GOOD_TEST_URLS[0], local_path="/tmp/candidate.jpg", image_metadata={"asin": "B000000001", "rights_state": "unverified"})
+    asset = Image(user_id=user.id, source_url=GOOD_TEST_URLS[0], local_path=str(path), image_metadata={"asin": "B000000001", "sha256": digest, "rights_state": "unverified"})
     db_session.add(asset)
     db_session.flush()
-    job = VineImageRecoveryJob(user_id=user.id, listing_id=listing.id, asin="B000000001", status="review_required", candidates_json=[{"image_id": asset.id, "storage_path": "/media/recovered/candidate.jpg", "operator_state": "pending_review", "rights_status": "unverified"}], page_evidence_json={"source_url": "https://www.amazon.com/dp/B000000001"})
+    job = VineImageRecoveryJob(user_id=user.id, listing_id=listing.id, asin="B000000001", status="review_required", candidates_json=[{"image_id": asset.id, "storage_path": "/media/candidate.jpg", "operator_state": "pending_review", "rights_status": "unverified"}], page_evidence_json={"source_url": "https://www.amazon.com/dp/B000000001"})
     db_session.add(job)
     db_session.commit()
     result = attach_vine_image_recovery_candidate(job.id, 0, db_session, user)
@@ -304,11 +319,17 @@ def test_image_recovery_candidate_requires_operator_attach_and_remains_pending_r
     assert candidate["operator_state"] == "suggested"
     assert candidate["metadata"]["rights_state"] == "unverified"
     assert candidate["metadata"]["identity_state"] == "asin_verified_variant_unverified"
-    assert listing.image_urls == ["/media/recovered/candidate.jpg"]
+    assert listing.image_urls == ["/media/candidate.jpg"]
+    assert candidate["metadata"]["candidate_sha256"] == digest
+    assert candidate["is_primary"] is False
+    assert result["preflight_jobs"]["ebay"]["queued"] is True
+    assert queued == [(listing.id, "ebay"), (listing.id, "facebook")]
 
 
-def test_recovery_candidate_uses_request_identity_when_shared_image_row_has_older_asin(db_session):
+def test_recovery_candidate_uses_request_identity_when_shared_image_row_has_older_asin(db_session, tmp_path, monkeypatch):
     from app.api.vine_imports import attach_vine_image_recovery_candidate
+    path, digest = _write_recovery_test_image(tmp_path, monkeypatch, "shared-hub.jpg")
+    monkeypatch.setattr("app.api.vine_imports.queue_listing_marketplace_preflight", lambda *_args, **_kwargs: {"queued": True})
 
     user = User(email=f"vine-shared-media-{uuid4()}@example.com", role="owner", is_admin=True)
     db_session.add(user)
@@ -323,18 +344,18 @@ def test_recovery_candidate_uses_request_identity_when_shared_image_row_has_olde
     evidence = {
         "requested_asin": "B0HGLHH7PL", "page_asin": "B0HGLHH7PL",
         "identity_method": "asin_cross_check", "identity_state": "asin_verified",
-        "quality_evidence": {"sha256": "a" * 64},
+        "quality_evidence": {"sha256": digest},
     }
     # Media is content-addressed and reused across listings; its first record
     # may retain another ASIN even when this candidate has exact page evidence.
-    asset = Image(user_id=user.id, source_url=source_url, local_path="/tmp/shared-hub.jpg",
-                  image_metadata={"asin": "B0HGLJ69MC", "sha256": "a" * 64})
+    asset = Image(user_id=user.id, source_url=source_url, local_path=str(path),
+                  image_metadata={"asin": "B0HGLJ69MC", "sha256": digest})
     db_session.add(asset)
     db_session.flush()
     candidate = {
-        "image_id": asset.id, "storage_path": "/media/recovered/shared-hub.jpg",
+        "image_id": asset.id, "storage_path": "/media/shared-hub.jpg",
         "source_url": source_url, "source_page_url": "https://www.amazon.com/dp/B0HGLHH7PL",
-        "sha256": "a" * 64, "identity_state": "asin_verified_variant_unverified",
+        "sha256": digest, "identity_state": "asin_verified_variant_unverified",
         "identity_evidence": evidence,
     }
     job = VineImageRecoveryJob(user_id=user.id, listing_id=listing.id, asin="B0HGLHH7PL",
@@ -357,8 +378,9 @@ def test_recovery_candidate_uses_request_identity_when_shared_image_row_has_olde
     assert attached["metadata"]["rights_state"] == "unverified"
 
 
-def test_recovery_candidate_rejects_conflicting_request_or_changed_media_hash(db_session):
+def test_recovery_candidate_rejects_conflicting_request_or_changed_media_hash(db_session, tmp_path, monkeypatch):
     from app.api.vine_imports import attach_vine_image_recovery_candidate
+    path, digest = _write_recovery_test_image(tmp_path, monkeypatch, "mismatched.jpg")
 
     user = User(email=f"vine-mismatch-media-{uuid4()}@example.com", role="owner", is_admin=True)
     db_session.add(user)
@@ -367,8 +389,8 @@ def test_recovery_candidate_rejects_conflicting_request_or_changed_media_hash(db
                       source_metadata={"asin": "B000000001"}, image_urls=[], listing_images=[])
     db_session.add(listing)
     db_session.flush()
-    asset = Image(user_id=user.id, source_url=GOOD_TEST_URLS[0], local_path="/tmp/mismatched.jpg",
-                  image_metadata={"asin": "B000000001", "sha256": "b" * 64})
+    asset = Image(user_id=user.id, source_url=GOOD_TEST_URLS[0], local_path=str(path),
+                  image_metadata={"asin": "B000000001", "sha256": digest})
     db_session.add(asset)
     db_session.flush()
     candidate = {
@@ -390,8 +412,8 @@ def test_recovery_candidate_rejects_conflicting_request_or_changed_media_hash(db
 
     # Even when the content hash is consistent, a contradictory page ASIN is
     # not attachable under an ASIN-verified identity label.
-    candidate["sha256"] = "b" * 64
-    candidate["identity_evidence"]["quality_evidence"]["sha256"] = "b" * 64
+    candidate["sha256"] = digest
+    candidate["identity_evidence"]["quality_evidence"]["sha256"] = digest
     candidate["identity_evidence"]["page_asin"] = "B000000002"
     candidate["identity_state"] = "asin_verified"
     job.candidates_json = [candidate]
@@ -428,7 +450,6 @@ def test_recovery_candidate_cannot_attach_to_a_different_linked_listing_or_reviv
         attach_vine_image_recovery_candidate(job.id, 0, db_session, user)
     db_session.refresh(listing)
     assert listing.listing_images == []
-
     listing.source_metadata = {"asin": "B000000001"}
     job.candidates_json = [{"image_id": asset.id, "operator_state": "rejected"}]
     db_session.commit()
@@ -437,6 +458,196 @@ def test_recovery_candidate_cannot_attach_to_a_different_linked_listing_or_reviv
     db_session.refresh(listing)
     assert listing.listing_images == []
 
+
+def test_recovery_candidate_page_asin_alias_conflict_is_not_exact(db_session):
+    from app.services.vine_image_recovery import candidate_media_identity
+
+    job = VineImageRecoveryJob(asin="B000000001")
+    candidate = {
+        "identity_state": "manufacturer_model_match_review_required",
+        "identity_evidence": {"requested_asin": "B000000001", "source_asin": "B000000002"},
+    }
+    image = Image(source_url=GOOD_TEST_URLS[0], local_path="/unused", image_metadata={})
+    result = candidate_media_identity(job, candidate, image)
+    assert result["page_asin"] == "B000000002"
+    assert result["page_asin_mismatch"] is True
+    assert result["attachable_for_review"] is False
+
+
+def test_recovery_candidate_uses_candidate_listing_asin_before_shared_image_asin(db_session):
+    from app.services.vine_image_recovery import candidate_media_identity
+
+    job = VineImageRecoveryJob(asin="B000000001")
+    candidate = {
+        "source_url": GOOD_TEST_URLS[0],
+        "identity_state": "asin_verified_variant_unverified",
+        "identity_evidence": {"listing_asin": "B000000001", "source_asin": "B000000001"},
+    }
+    # Image rows are shared by content/source and may have originated from a
+    # different listing. Candidate-specific evidence must win, while the page
+    # ASIN remains independently checked for contradiction.
+    image = Image(source_url=GOOD_TEST_URLS[0], local_path="/unused", image_metadata={"asin": "B000000009"})
+    result = candidate_media_identity(job, candidate, image)
+    assert result["requested_asin"] == "B000000001"
+    assert result["stored_media_asin"] == "B000000009"
+    assert result["matches_requested_asin"] is True
+    assert result["attachable_for_review"] is True
+
+
+def test_recovery_queue_reports_existing_gallery_association_without_mutating_job(db_session, tmp_path, monkeypatch):
+    path, digest = _write_recovery_test_image(tmp_path, monkeypatch, "already-associated.jpg")
+    user = User(email=f"vine-associated-view-{uuid4()}@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    public_path = "/media/already-associated.jpg"
+    listing = Listing(user_id=user.id, source_type="amazon_vine", title="Associated product", status=ListingStatus.draft,
+                      source_metadata={"asin": "B000000001"}, listing_images=[{"storage_path": public_path, "role": "gallery", "is_reference": True, "operator_state": "suggested", "metadata": {"rights_state": "unverified"}}],
+                      image_urls=[public_path], marketplace_data={"marketplace_preflight": {"by_marketplace": {"ebay": {"status": "blocked", "blockers": [{"code": "EBAY_IMAGES_MISSING", "message": "Reference only"}]}}}})
+    db_session.add(listing)
+    db_session.flush()
+    image = Image(user_id=user.id, source_url=GOOD_TEST_URLS[0], local_path=str(path), image_metadata={"asin": "B000000001", "sha256": digest})
+    db_session.add(image)
+    db_session.flush()
+    candidate = {"image_id": image.id, "storage_path": public_path, "sha256": digest,
+                 "identity_state": "asin_verified", "identity_evidence": {"requested_asin": "B000000001", "source_asin": "B000000001"}}
+    job = VineImageRecoveryJob(user_id=user.id, listing_id=listing.id, asin="B000000001", status="review_required", candidates_json=[candidate])
+    db_session.add(job)
+    db_session.commit()
+
+    rows = list_vine_image_recovery_jobs(db=db_session, current_user=user)
+    result = next(row for row in rows if row["id"] == job.id)
+    assert result["listing"]["id"] == listing.id
+    assert result["listing"]["ebay_blockers"][0]["code"] == "EBAY_IMAGES_MISSING"
+    assert result["candidates"][0]["attached_in_listing"] is True
+    assert result["candidates"][0]["attached_to_listing"] is True
+    assert db_session.get(VineImageRecoveryJob, job.id).candidates_json[0].get("attached_to_listing") is None
+
+
+def test_rejecting_attached_recovery_candidate_updates_review_state_and_requeues_preflight(db_session, tmp_path, monkeypatch):
+    from app.api.vine_imports import reject_vine_image_recovery_candidate
+    path, digest = _write_recovery_test_image(tmp_path, monkeypatch, "reject-attached.jpg")
+    queued = []
+    monkeypatch.setattr("app.api.vine_imports.queue_listing_marketplace_preflight", lambda listing_id, market, **kwargs: queued.append((listing_id, market)) or {"queued": True})
+    user = User(email=f"vine-reject-attached-{uuid4()}@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    public_path = "/media/reject-attached.jpg"
+    media_row = {"storage_path": public_path, "source_platform": "amazon", "role": "gallery", "is_primary": False,
+                 "operator_state": "suggested", "is_reference": True, "metadata": {"rights_state": "unverified"}}
+    listing = Listing(user_id=user.id, source_type="amazon_vine", title="Reject this candidate", status=ListingStatus.draft,
+                      source_metadata={"asin": "B000000001"}, listing_images=[media_row], image_urls=[public_path],
+                      marketplace_data={"marketplace_preflight": {"by_marketplace": {
+                          "ebay": {"status": "blocked"}, "facebook": {"status": "blocked"}, "mercari": {"status": "ready"},
+                      }}})
+    db_session.add(listing)
+    db_session.flush()
+    image = Image(user_id=user.id, source_url=GOOD_TEST_URLS[0], local_path=str(path), image_metadata={"asin": "B000000001", "sha256": digest})
+    db_session.add(image)
+    db_session.flush()
+    candidate = {"image_id": image.id, "storage_path": public_path, "operator_state": "pending_review", "attached_to_listing": True}
+    job = VineImageRecoveryJob(user_id=user.id, listing_id=listing.id, asin="B000000001", candidates_json=[candidate])
+    db_session.add(job)
+    db_session.commit()
+
+    result = reject_vine_image_recovery_candidate(job.id, 0, db_session, user)
+    db_session.refresh(listing)
+    db_session.refresh(job)
+    rejected = listing.listing_images[0]
+    assert result["operator_state"] == "rejected"
+    assert job.candidates_json[0]["operator_state"] == "rejected"
+    assert rejected["operator_state"] == "rejected" and rejected["operator_rejected"] is True
+    assert rejected["is_reference"] is True and rejected["metadata"]["rights_state"] == "unverified"
+    assert "ebay" not in listing.marketplace_data["marketplace_preflight"]["by_marketplace"]
+    assert "facebook" not in listing.marketplace_data["marketplace_preflight"]["by_marketplace"]
+    assert "mercari" in listing.marketplace_data["marketplace_preflight"]["by_marketplace"]
+    assert queued == [(listing.id, "ebay"), (listing.id, "facebook")]
+    response = list_vine_image_recovery_jobs(db=db_session, current_user=user)
+    returned = next(row for row in response if row["id"] == job.id)["candidates"][0]
+    assert returned["operator_state"] == "rejected"
+
+
+def test_recovery_candidate_file_must_exist_decode_and_match_stored_hash(db_session, tmp_path, monkeypatch):
+    from app.api.vine_imports import attach_vine_image_recovery_candidate
+    path, digest = _write_recovery_test_image(tmp_path, monkeypatch, "vanished.jpg")
+    user = User(email=f"vine-missing-file-{uuid4()}@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(user_id=user.id, source_type="amazon_vine", title="File check",
+                      source_metadata={"asin": "B000000001"}, image_urls=[], listing_images=[])
+    db_session.add(listing)
+    db_session.flush()
+    asset = Image(user_id=user.id, source_url=GOOD_TEST_URLS[0], local_path=str(path),
+                  image_metadata={"asin": "B000000001", "sha256": digest})
+    db_session.add(asset)
+    db_session.flush()
+    job = VineImageRecoveryJob(user_id=user.id, listing_id=listing.id, asin="B000000001",
+                               candidates_json=[{"image_id": asset.id, "storage_path": "/media/vanished.jpg",
+                                                 "sha256": digest, "identity_state": "asin_verified",
+                                                 "identity_evidence": {"requested_asin": "B000000001", "page_asin": "B000000001"}}])
+    db_session.add(job)
+    db_session.commit()
+    path.unlink()
+    with pytest.raises(HTTPException, match="Candidate file is missing"):
+        attach_vine_image_recovery_candidate(job.id, 0, db_session, user)
+    db_session.refresh(listing)
+    assert listing.listing_images == []
+
+
+def test_five_recovery_candidate_review_attachments_are_persistent_and_safe(db_session, tmp_path, monkeypatch):
+    from app.api.vine_imports import attach_vine_image_recovery_candidate
+    queued = []
+    monkeypatch.setattr("app.api.vine_imports.queue_listing_marketplace_preflight", lambda listing_id, market, **kwargs: queued.append((listing_id, market)) or {"queued": True})
+    user = User(email=f"vine-five-review-{uuid4()}@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    fixtures = []
+    for index in range(5):
+        asin = f"B0STAGE00{index}"
+        path, digest = _write_recovery_test_image(tmp_path, monkeypatch, f"candidate-{index}.jpg")
+        approved = {"storage_path": f"/media/approved-{index}.jpg", "role": "primary", "is_primary": True,
+                    "operator_state": "approved", "is_reference": False, "display_order": 0}
+        listing = Listing(user_id=user.id, source_type="amazon_vine", title=f"Staging product {index}",
+                          status=ListingStatus.draft, source_metadata={"asin": asin}, image_urls=[approved["storage_path"]],
+                          listing_images=[approved], marketplace_data={"marketplace_preflight": {"by_marketplace": {
+                              "ebay": {"status": "ready", "blockers": []},
+                              "facebook": {"status": "blocked", "blockers": [{"code": "FACEBOOK_CATEGORY_MISSING", "message": "Category required"}]},
+                              "mercari": {"status": "ready", "blockers": []},
+                          }}})
+        db_session.add(listing)
+        db_session.flush()
+        asset = Image(user_id=user.id, source_url=f"https://m.media-amazon.com/images/I/{index}.jpg", local_path=str(path),
+                      image_metadata={"asin": f"B0SHARED00{index}", "sha256": digest})
+        db_session.add(asset)
+        db_session.flush()
+        candidate = {"image_id": asset.id, "storage_path": f"/media/candidate-{index}.jpg", "source_url": asset.source_url,
+                     "source_page_url": f"https://www.amazon.com/dp/{asin}", "source_title": f"Staging product {index}",
+                     "sha256": digest, "operator_state": "pending_review", "identity_state": "asin_verified_variant_unverified",
+                     "identity_evidence": {"requested_asin": asin, "page_asin": asin, "quality_evidence": {"sha256": digest}}}
+        job = VineImageRecoveryJob(user_id=user.id, listing_id=listing.id, asin=asin, status="review_required", candidates_json=[candidate])
+        db_session.add(job)
+        db_session.flush()
+        fixtures.append((listing.id, job.id, approved["storage_path"], candidate["storage_path"], asin))
+    db_session.commit()
+
+    for listing_id, job_id, approved_path, candidate_path, asin in fixtures:
+        listing = db_session.get(Listing, listing_id)
+        result = attach_vine_image_recovery_candidate(job_id, 0, db_session, user)
+        db_session.expire(listing)
+        persisted = db_session.get(Listing, listing_id)
+        assert result["image_review_state"] == "suggested"
+        assert result["rights_state"] == "unverified"
+        assert persisted.source_metadata["asin"] == asin
+        assert len(persisted.listing_images) == 2
+        assert persisted.listing_images[0]["storage_path"] == approved_path
+        attached = next(row for row in persisted.listing_images if row["storage_path"] == candidate_path)
+        assert attached["is_reference"] is True
+        assert attached["operator_state"] == "suggested"
+        assert attached["metadata"]["rights_state"] == "unverified"
+        assert "ebay" not in (persisted.marketplace_data or {}).get("marketplace_preflight", {}).get("by_marketplace", {})
+        assert "facebook" not in (persisted.marketplace_data or {}).get("marketplace_preflight", {}).get("by_marketplace", {})
+        assert "mercari" in (persisted.marketplace_data or {}).get("marketplace_preflight", {}).get("by_marketplace", {})
+    assert len([row for row in queued if row[1] == "ebay"]) == 5
+    assert len([row for row in queued if row[1] == "facebook"]) == 5
 
 def test_catalog_reference_candidate_attachment_is_idempotent_and_preserves_approved_gallery(db_session, tmp_path):
     from io import BytesIO

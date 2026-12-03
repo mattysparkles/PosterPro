@@ -28,6 +28,30 @@ describe('Vine image recovery identity presentation', () => {
     expect(result.canAttach).toBe(true);
     expect(result.message).toMatch(/ASIN B0HGLJ69MC differs/);
     expect(result.message).toMatch(/Title evidence only/);
+    expect(result.identityClass).toBe('different_page_asin_review');
+  });
+
+  it('reads legacy source_asin evidence and never calls a contradictory page an exact match', () => {
+    const result = vineRecoveryCandidateIdentity(job, {
+      identity_state: 'asin_verified',
+      identity_evidence: { requested_asin: job.asin, source_asin: 'B0HGLJ69MC' },
+      media_identity: attachable,
+    });
+
+    expect(result.canAttach).toBe(false);
+    expect(result.identityClass).toBe('different_page_asin_review');
+    expect(result.message).toMatch(/differs from B0HGLHH7PL/);
+  });
+
+  it('uses candidate listing ASIN before shared image metadata', () => {
+    const result = vineRecoveryCandidateIdentity(job, {
+      identity_state: 'asin_verified_variant_unverified',
+      identity_evidence: { listing_asin: job.asin, source_asin: job.asin },
+      media_identity: { ...attachable, requested_asin: job.asin, page_asin: job.asin },
+    });
+
+    expect(result.canAttach).toBe(true);
+    expect(result.message).toMatch(/Product page ASIN B0HGLHH7PL matched/);
   });
 
   it('does not offer attachment when stored candidate provenance is inconsistent', () => {
@@ -48,6 +72,17 @@ describe('Vine image recovery identity presentation', () => {
 
     expect(result.canAttach).toBe(false);
     expect(result.message).toMatch(/identity evidence/i);
+  });
+
+  it('keeps a missing file out of selection even when identity matches', () => {
+    const result = vineRecoveryCandidateIdentity(job, {
+      identity_state: 'asin_verified',
+      identity_evidence: { requested_asin: job.asin, page_asin: job.asin },
+      media_identity: { available: true, file_available: false, attachable_for_review: false },
+    });
+
+    expect(result.canAttach).toBe(false);
+    expect(result.message).toMatch(/file is missing/i);
   });
 
   it('keeps a legacy candidate actionable only when its stored ASIN matches the request', () => {

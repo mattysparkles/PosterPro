@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import unquote
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
+from app.services.image_quality import MAX_IMAGE_BYTES, validate_image_file
 from app.models.models import VineImageRecoveryJob
 
 MAX_ATTEMPTS = 4
@@ -59,12 +64,16 @@ def candidate_media_identity(job: VineImageRecoveryJob, candidate: dict, image) 
     gallery_evidence = evidence.get("gallery_source_evidence") if isinstance(evidence.get("gallery_source_evidence"), dict) else {}
     requested_asin = str(
         evidence.get("requested_asin")
+        or evidence.get("listing_asin")
+        or evidence.get("asin")
         or metadata.get("asin")
         or ""
     ).strip().upper() or None
     page_asin = str(
         evidence.get("page_asin")
         or gallery_evidence.get("page_asin")
+        or evidence.get("source_page_asin")
+        or evidence.get("source_asin")
         or metadata.get("source_page_asin")
         or ""
     ).strip().upper() or None
@@ -111,3 +120,81 @@ def candidate_media_identity(job: VineImageRecoveryJob, candidate: dict, image) 
             and content_hash_matches and not explicit_page_conflict
         ),
     }
+
+
+def inspect_candidate_file(candidate: dict, image) -> dict:
+    """Read-only validation of the persistent file before review attachment.
+
+    Candidate JSON and Image rows can outlive a removed, corrupt, or mismatched
+    file. Resolve both references beneath PosterPro's configured media root;
+    never accept a path outside that root or let the UI attach a stale path.
+    """
+    path, path_matches_image = resolve_candidate_path(candidate, image)
+    if not path or not path_matches_image or not path.is_file():
+        return {"available": False, "valid_image": False, "hash_matches": False, "reason": "candidate_file_missing_or_outside_storage"}
+
+    try:
+        if path.stat().st_size > MAX_IMAGE_BYTES:
+            return {"available": False, "valid_image": False, "hash_matches": False, "reason": "candidate_file_exceeds_image_limit"}
+        hasher = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(64 * 1024), b""):
+                hasher.update(block)
+        digest = hasher.hexdigest()
+    except OSError:
+        return {"available": False, "valid_image": False, "hash_matches": False, "reason": "candidate_file_unreadable"}
+
+    metadata = image.image_metadata if image and isinstance(image.image_metadata, dict) else {}
+    evidence = candidate.get("identity_evidence") if isinstance(candidate.get("identity_evidence"), dict) else {}
+    quality_evidence = evidence.get("quality_evidence") if isinstance(evidence.get("quality_evidence"), dict) else {}
+    expected_hashes = {
+        str(value).strip().lower()
+        for value in (candidate.get("sha256"), quality_evidence.get("sha256"), metadata.get("sha256"))
+        if value
+    }
+    hash_matches = not expected_hashes or expected_hashes == {digest}
+    quality = validate_image_file(str(path), source_url=str(candidate.get("source_url") or getattr(image, "source_url", "") or ""))
+    valid_image = quality.get("verdict") not in {"unreachable", "decode_failed", "confirmed_placeholder", "suspected_placeholder"}
+    return {
+        "available": True,
+        "valid_image": valid_image,
+        "hash_matches": hash_matches,
+        "sha256": digest,
+        "quality_verdict": quality.get("verdict"),
+        "quality_reasons": quality.get("reasons") or [],
+        "reason": None if valid_image and hash_matches else "candidate_file_hash_or_image_validation_failed",
+    }
+
+
+def resolve_candidate_path(candidate: dict, image) -> tuple[Path | None, bool]:
+    configured_root = Path(settings.storage_root)
+    root = configured_root if configured_root.is_absolute() else (Path(__file__).resolve().parents[2] / configured_root).resolve()
+    root = root.resolve()
+
+    def resolve(raw_value: object) -> Path | None:
+        raw = str(raw_value or "").strip()
+        if not raw:
+            return None
+        if raw.startswith("/media/"):
+            path = root / unquote(raw.removeprefix("/media/"))
+        else:
+            path = Path(unquote(raw))
+            if not path.is_absolute():
+                path = root / path
+        try:
+            resolved = path.resolve(strict=False)
+            resolved.relative_to(root)
+            return resolved
+        except (OSError, ValueError):
+            return None
+
+    image_path = resolve(getattr(image, "local_path", None)) if image else None
+    candidate_path = resolve(candidate.get("storage_path"))
+    path = candidate_path or image_path
+    same_file = not (candidate_path and image_path) or candidate_path == image_path
+    return path, bool(path and same_file)
+
+
+def candidate_file_exists(candidate: dict, image) -> bool:
+    path, path_matches_image = resolve_candidate_path(candidate, image)
+    return bool(path and path_matches_image and path.is_file())

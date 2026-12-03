@@ -19,7 +19,8 @@ from app.core.database import get_db
 from app.models.models import Image, Listing, VineImageRecoveryJob, VineImportBatch, VineImportItem, User
 from app.services.process_notifications import create_process_notification
 from app.services.vine_import_service import VineImportService
-from app.services.vine_image_recovery import candidate_media_identity, serialize_job
+from app.services.vine_image_recovery import candidate_file_exists, candidate_media_identity, inspect_candidate_file, serialize_job
+from app.services.preflight_queue import invalidate_marketplace_preflight, queue_listing_marketplace_preflight
 from app.workers.tasks import build_vine_batch_drafts_task, repair_recent_vine_images_task
 
 router = APIRouter(prefix="/imports/vine", tags=["vine-imports"])
@@ -38,6 +39,17 @@ def list_vine_image_recovery_jobs(
     if status:
         query = query.where(VineImageRecoveryJob.status == status)
     jobs = db.execute(query.order_by(VineImageRecoveryJob.updated_at.desc()).limit(250)).scalars().all()
+    linked_listing_ids = {job.listing_id for job in jobs if job.listing_id}
+    linked_listings = {
+        listing.id: listing
+        for listing in db.execute(
+            select(Listing).where(
+                Listing.user_id == current_user.id,
+                Listing.id.in_(linked_listing_ids),
+                Listing.source_type == "amazon_vine",
+            )
+        ).scalars().all()
+    } if linked_listing_ids else {}
     # Candidate rows are durable review evidence, but older queue entries may
     # point at media discovered for a neighboring ASIN. Enrich in one bounded
     # query so the UI can distinguish those candidates before offering attach.
@@ -66,7 +78,40 @@ def list_vine_image_recovery_jobs(
     serialized = []
     for job in jobs:
         payload = serialize_job(job)
+        listing = linked_listings.get(job.listing_id)
+        if listing:
+            marketplace_data = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
+            preflight_root = marketplace_data.get("marketplace_preflight") if isinstance(marketplace_data.get("marketplace_preflight"), dict) else {}
+            by_marketplace = preflight_root.get("by_marketplace") if isinstance(preflight_root.get("by_marketplace"), dict) else {}
+            ebay = by_marketplace.get("ebay") if isinstance(by_marketplace.get("ebay"), dict) else {}
+            blockers = ebay.get("submission_blockers") or ebay.get("blockers") or []
+            payload["listing"] = {
+                "id": listing.id,
+                "title": listing.title,
+                "status": getattr(listing.status, "value", listing.status),
+                "gallery_count": len(listing.listing_images or []),
+                "ebay_readiness": ebay.get("status") or "not_checked",
+                "ebay_blockers": [
+                    {
+                        "code": row.get("code") if isinstance(row, dict) else None,
+                        "message": row.get("message") if isinstance(row, dict) else str(row),
+                    }
+                    for row in blockers[:8]
+                ],
+            }
+        else:
+            payload["listing"] = None
         candidates = []
+        listing_media_paths = {
+            str(row.get("storage_path") or "")
+            for row in (listing.listing_images or [])
+            if listing and isinstance(row, dict) and row.get("storage_path")
+        } if listing else set()
+        listing_media_by_path = {
+            str(row.get("storage_path") or ""): row
+            for row in (listing.listing_images or [])
+            if listing and isinstance(row, dict) and row.get("storage_path")
+        } if listing else {}
         for raw_candidate in payload["candidates"]:
             candidate = dict(raw_candidate) if isinstance(raw_candidate, dict) else {}
             image_id = candidate.get("image_id")
@@ -75,7 +120,21 @@ def list_vine_image_recovery_jobs(
             except (TypeError, ValueError):
                 candidate_id = None
             image = candidate_media.get(candidate_id) if candidate_id else None
-            candidate["media_identity"] = candidate_media_identity(job, candidate, image)
+            media_identity = candidate_media_identity(job, candidate, image)
+            media_identity["file_available"] = candidate_file_exists(candidate, image)
+            media_identity["attachable_for_review"] = bool(
+                media_identity["attachable_for_review"] and media_identity["file_available"]
+            )
+            candidate["media_identity"] = media_identity
+            candidate_path = str(candidate.get("storage_path") or "")
+            candidate["attached_in_listing"] = bool(candidate_path and candidate_path in listing_media_paths)
+            candidate["attached_to_listing"] = bool(candidate.get("attached_to_listing") or candidate["attached_in_listing"])
+            listing_media = listing_media_by_path.get(candidate_path)
+            if listing_media:
+                candidate["listing_media_state"] = listing_media.get("operator_state") or "suggested"
+                candidate["listing_media_is_reference"] = bool(listing_media.get("is_reference"))
+                if listing_media.get("operator_state") == "rejected" or listing_media.get("operator_rejected"):
+                    candidate["operator_state"] = "rejected"
             candidates.append(candidate)
         payload["candidates"] = candidates
         serialized.append(payload)
@@ -135,19 +194,37 @@ def attach_vine_image_recovery_candidate(
             status_code=409,
             detail="Candidate evidence does not safely match this recovery job; review its ASIN, source URL, and content hash.",
         )
-    images = [dict(row) for row in (listing.listing_images or []) if isinstance(row, dict)]
     public_path = candidate.get("storage_path") or image.local_path
-    if not any(row.get("storage_path") == public_path for row in images):
+    existing_media = next(
+        (row for row in (listing.listing_images or []) if isinstance(row, dict) and str(row.get("storage_path") or "") == str(public_path)),
+        None,
+    )
+    if existing_media and (existing_media.get("operator_state") == "rejected" or existing_media.get("operator_rejected")):
+        raise HTTPException(status_code=409, detail="Candidate was rejected on the linked listing and cannot be reattached")
+    file_check = inspect_candidate_file(candidate, image)
+    if not file_check["available"] or not file_check["valid_image"] or not file_check["hash_matches"]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Candidate file is missing, corrupt, a known placeholder, or does not match its stored hash ({file_check['reason'] or file_check['quality_verdict']}).",
+        )
+    images = [dict(row) for row in (listing.listing_images or []) if isinstance(row, dict)]
+    was_already_associated = any(row.get("storage_path") == public_path for row in images)
+    if not was_already_associated:
         images.append({
             "storage_path": public_path, "source_url": image.source_url,
             "source_page_url": candidate.get("source_page_url") or (job.page_evidence_json.get("source_url") if isinstance(job.page_evidence_json, dict) else None),
             "source_platform": "amazon", "role": "gallery", "operator_state": "suggested",
-            "is_reference": True, "display_order": len(images),
+            "is_reference": True, "is_primary": False, "display_order": len(images),
             "metadata": {
                 "source": "amazon_vine_browser_gallery_candidate", "asin": job.asin,
                 "identity_state": identity.get("identity_state"),
                 "identity_method": identity.get("identity_method") or "unknown",
                 "source_page_asin": identity.get("page_asin"),
+                "source_page_title": candidate.get("source_title"),
+                "candidate_acquired_at": candidate.get("acquired_at") or candidate.get("collected_at") or candidate.get("fetched_at") or candidate.get("downloaded_at") or candidate.get("acquisition_timestamp"),
+                "variation_evidence": candidate.get("variation_evidence") or candidate.get("identity_evidence"),
+                "candidate_sha256": file_check.get("sha256"),
+                "file_quality_verdict": file_check.get("quality_verdict"),
                 "rights_state": "unverified",
                 "operator_review_required": True,
             },
@@ -157,6 +234,8 @@ def attach_vine_image_recovery_candidate(
         if public_path not in urls:
             urls.append(public_path)
         listing.image_urls = urls
+        for marketplace in ("ebay", "facebook"):
+            invalidate_marketplace_preflight(listing, marketplace)
     candidate["attached_to_listing"] = True
     candidate["attached_at"] = datetime.utcnow().isoformat()
     candidates = list(job.candidates_json or [])
@@ -165,7 +244,18 @@ def attach_vine_image_recovery_candidate(
     db.add(listing)
     db.add(job)
     db.commit()
-    return {"listing_id": listing.id, "candidate": candidate, "image_review_state": "suggested", "rights_state": "unverified"}
+    preflight_jobs = {}
+    if not was_already_associated:
+        for marketplace in ("ebay", "facebook"):
+            preflight_jobs[marketplace] = queue_listing_marketplace_preflight(
+                listing.id, marketplace, reason="vine_reference_image_attached_for_review",
+            )
+    return {
+        "listing_id": listing.id, "candidate": candidate,
+        "image_review_state": "suggested", "rights_state": "unverified",
+        "already_associated": was_already_associated,
+        "preflight_jobs": preflight_jobs,
+    }
 
 
 @router.post("/image-recovery-jobs/{job_id}/candidates/{candidate_index}/reject")
@@ -180,11 +270,42 @@ def reject_vine_image_recovery_candidate(
     if not job or candidate_index < 0 or candidate_index >= len(job.candidates_json or []):
         raise HTTPException(status_code=404, detail="Recovery candidate not found")
     candidates = list(job.candidates_json or [])
-    candidates[candidate_index] = {**dict(candidates[candidate_index]), "operator_state": "rejected", "rejected_at": datetime.utcnow().isoformat()}
+    candidate = dict(candidates[candidate_index])
+    candidate["operator_state"] = "rejected"
+    candidate["rejected_at"] = datetime.utcnow().isoformat()
+    listing = None
+    if job.listing_id:
+        listing = db.execute(select(Listing).where(Listing.id == job.listing_id, Listing.user_id == current_user.id, Listing.source_type == "amazon_vine")).scalar_one_or_none()
+        if not listing:
+            raise HTTPException(status_code=404, detail="Vine listing not found")
+        listing_metadata = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
+        listing_asin = str(listing_metadata.get("asin") or listing_metadata.get("amazon_match_asin") or "").strip().upper()
+        if listing_asin != job.asin.upper():
+            raise HTTPException(status_code=409, detail="Recovery ASIN does not match the linked Vine listing")
+        candidate_path = str(candidate.get("storage_path") or "")
+        images = [dict(row) for row in (listing.listing_images or []) if isinstance(row, dict)]
+        changed = False
+        for image_row in images:
+            if str(image_row.get("storage_path") or "") != candidate_path:
+                continue
+            image_row.update({"operator_state": "rejected", "operator_approved": False, "operator_rejected": True})
+            changed = True
+        if changed:
+            listing.listing_images = images
+            for marketplace in ("ebay", "facebook"):
+                invalidate_marketplace_preflight(listing, marketplace)
+            db.add(listing)
+    candidates[candidate_index] = candidate
     job.candidates_json = candidates
     db.add(job)
     db.commit()
-    return {"job_id": job.id, "candidate_index": candidate_index, "operator_state": "rejected"}
+    preflight_jobs = {}
+    if listing and changed:
+        for marketplace in ("ebay", "facebook"):
+            preflight_jobs[marketplace] = queue_listing_marketplace_preflight(
+                listing.id, marketplace, reason="vine_reference_image_rejected",
+            )
+    return {"job_id": job.id, "listing_id": listing.id if listing else None, "candidate_index": candidate_index, "operator_state": "rejected", "preflight_jobs": preflight_jobs}
 
 
 @router.post("/upload", response_model=VineImportBatchResponse)

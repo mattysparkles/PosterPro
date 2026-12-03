@@ -99,6 +99,30 @@ export default function VineImportPage() {
   const [workflowStage, setWorkflowStage] = useState('');
   const [filterMode, setFilterMode] = useState('all');
   const [imageRecoveryJobs, setImageRecoveryJobs] = useState([]);
+  const [recoveryQueueFilter, setRecoveryQueueFilter] = useState('priority');
+  const [recoverySearch, setRecoverySearch] = useState('');
+  const [selectedRecoveryCandidates, setSelectedRecoveryCandidates] = useState([]);
+  const [recoverySelectionHydratedKey, setRecoverySelectionHydratedKey] = useState(null);
+  const [bulkRecoveryBusy, setBulkRecoveryBusy] = useState(false);
+
+  const recoverySelectionStorageKey = user?.id ? `posterpro-vine-recovery-selection:${user.id}` : null;
+  useEffect(() => {
+    if (!recoverySelectionStorageKey || typeof window === 'undefined') return;
+    setRecoverySelectionHydratedKey(null);
+    try {
+      const stored = JSON.parse(window.sessionStorage.getItem(recoverySelectionStorageKey) || '[]');
+      setSelectedRecoveryCandidates(Array.isArray(stored) ? stored.filter((value) => typeof value === 'string').slice(0, 20) : []);
+    } catch {
+      setSelectedRecoveryCandidates([]);
+    }
+    const timer = window.setTimeout(() => setRecoverySelectionHydratedKey(recoverySelectionStorageKey), 0);
+    return () => window.clearTimeout(timer);
+  }, [recoverySelectionStorageKey]);
+
+  useEffect(() => {
+    if (recoverySelectionHydratedKey !== recoverySelectionStorageKey || !recoverySelectionStorageKey || typeof window === 'undefined') return;
+    window.sessionStorage.setItem(recoverySelectionStorageKey, JSON.stringify(selectedRecoveryCandidates.slice(0, 20)));
+  }, [recoverySelectionHydratedKey, recoverySelectionStorageKey, selectedRecoveryCandidates]);
 
   const runAutoBuild = async (batchId, options = {}) => {
     setBusyAction('auto-build');
@@ -194,10 +218,69 @@ export default function VineImportPage() {
     try {
       if (action === 'attach') await attachVineImageRecoveryCandidate(job.id, index);
       else await rejectVineImageRecoveryCandidate(job.id, index);
+      setSelectedRecoveryCandidates((current) => current.filter((key) => key !== `${job.id}:${index}`));
       await Promise.all([loadImageRecoveryJobs(), loadBatches(activeBatch?.id)]);
       toast.success(action === 'attach' ? 'Candidate added to the draft as a pending reference image.' : 'Candidate rejected; source media retained for audit.');
     } catch (error) { toast.error(error.message || 'Image review action failed.'); }
     finally { setBusyAction(''); }
+  };
+
+  const recoveryQueue = useMemo(() => {
+    const query = recoverySearch.trim().toLowerCase();
+    const rows = imageRecoveryJobs.map((job) => {
+      const candidates = (job.candidates || []).map((candidate, index) => ({
+        candidate,
+        index,
+        identity: vineRecoveryCandidateIdentity(job, candidate),
+      }));
+      const exactCount = candidates.filter((row) => row.identity.identityClass === 'exact_page_asin').length;
+      const selectableCount = candidates.filter((row) => row.identity.canAttach && !row.candidate.attached_to_listing && row.candidate.operator_state !== 'rejected').length;
+      const listingStatus = String(job.listing?.status || '').toLowerCase();
+      const isActive = !!job.listing && !['archived', 'archived_sold', 'sold', 'deleted'].includes(listingStatus);
+      return { job, candidates, exactCount, selectableCount, isActive };
+    }).filter(({ job, candidates, exactCount, selectableCount, isActive }) => {
+      const matchesSearch = !query || [job.asin, job.title_hint, job.listing?.title, job.listing_id]
+        .some((value) => String(value || '').toLowerCase().includes(query));
+      if (!matchesSearch) return false;
+      if (recoveryQueueFilter === 'active' && !isActive) return false;
+      if (recoveryQueueFilter === 'exact' && !exactCount) return false;
+      if (recoveryQueueFilter === 'uncertain' && !candidates.some((row) => row.identity.identityClass !== 'exact_page_asin')) return false;
+      if (recoveryQueueFilter === 'ready_to_review' && !selectableCount) return false;
+      if (recoveryQueueFilter === 'retry' && !(['pending_authorization', 'manual_review_required', 'unavailable'].includes(job.status) && job.attempts < 4)) return false;
+      if (recoveryQueueFilter === 'attached' && !candidates.some((row) => row.candidate.attached_to_listing)) return false;
+      return true;
+    });
+    const priority = (row) => (row.isActive ? 100 : 0) + (row.exactCount ? 20 : 0) + Math.min(row.selectableCount, 10);
+    return rows.sort((a, b) => priority(b) - priority(a) || Number(b.job.id) - Number(a.job.id));
+  }, [imageRecoveryJobs, recoveryQueueFilter, recoverySearch]);
+
+  const selectedRecoveryRows = useMemo(() => imageRecoveryJobs.flatMap((job) => (job.candidates || []).map((candidate, index) => ({
+    key: `${job.id}:${index}`, job, candidate, index,
+    identity: vineRecoveryCandidateIdentity(job, candidate),
+  }))).filter((row) => selectedRecoveryCandidates.includes(row.key) && row.identity.canAttach && !row.candidate.attached_to_listing && row.candidate.operator_state !== 'rejected'), [imageRecoveryJobs, selectedRecoveryCandidates]);
+
+  const attachSelectedRecoveryCandidates = async () => {
+    const selected = selectedRecoveryRows.slice(0, 20);
+    if (!selected.length || selected.length > 20) return;
+    setBulkRecoveryBusy(true);
+    let attached = 0;
+    const failed = [];
+    try {
+      for (const row of selected) {
+        try {
+          await attachVineImageRecoveryCandidate(row.job.id, row.index);
+          attached += 1;
+          setSelectedRecoveryCandidates((current) => current.filter((key) => key !== row.key));
+        } catch (error) {
+          failed.push(`${row.job.asin}: ${error.message || 'attach failed'}`);
+        }
+      }
+      await Promise.all([loadImageRecoveryJobs(), loadBatches(activeBatch?.id)]);
+      if (failed.length) toast.error(`${attached} added as pending references; ${failed.length} failed. ${failed[0]}`);
+      else toast.success(`${attached} candidate${attached === 1 ? '' : 's'} added as pending references. Identity, rights and marketplace eligibility remain separate reviews.`);
+    } finally {
+      setBulkRecoveryBusy(false);
+    }
   };
 
   const items = activeBatch?.items || [];
@@ -282,21 +365,65 @@ export default function VineImportPage() {
       <PageFrame>
       <PageSplit columnsClassName="xl:grid-cols-[minmax(0,1fr)_340px]">
       <PageMain>
-      <CollapsiblePanel title="Vine image recovery review" description="Review each candidate's product-page identity before adding it as a pending reference image. Variation and image rights remain unverified until reviewed." badge={`${imageRecoveryJobs.filter((job) => job.status === 'review_required').length} to review`}>
+      <CollapsiblePanel title="Vine image recovery review" description="Prioritize active drafts, compare each requested ASIN with captured page evidence, then add selected files only as pending references. This does not approve identity, image rights, or publication eligibility." badge={`${imageRecoveryJobs.length} recovery jobs`}>
         {!imageRecoveryJobs.length ? <p className="text-sm text-[#667085]">No image recovery requests are queued.</p> : <div className="space-y-4">
-          {imageRecoveryJobs.map((job) => <div key={job.id} className="rounded-xl border border-[#e4e7ec] p-4">
-            <div className="mb-3 flex flex-wrap items-start justify-between gap-2"><div><p className="font-semibold text-[#101828]">{job.title_hint || job.asin} <span className="text-xs font-normal text-[#667085]">({job.asin})</span></p><p className="mt-1 text-xs text-[#667085]">Status: {job.status} · Attempts: {job.attempts} · Rights: unverified</p></div>{job.listing_id ? <Link className="text-xs text-blue-700 underline" href={`/listings/${job.listing_id}`}>Open draft</Link> : null}</div>
-            {job.last_error ? <p className="mb-3 text-xs text-amber-800">{job.last_error}</p> : null}
-            {['pending_authorization', 'manual_review_required', 'unavailable'].includes(job.status) && job.attempts < 4 ? <Button size="sm" variant="outline" onClick={async () => { try { await retryVineImageRecoveryJob(job.id); await loadImageRecoveryJobs(); toast.success('Recovery request queued for its bounded retry.'); } catch (error) { toast.error(error.message || 'Could not queue retry.'); } }}>Retry when collector is available</Button> : null}
-            {job.candidates?.length ? <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{job.candidates.map((candidate, index) => {
-              const identity = vineRecoveryCandidateIdentity(job, candidate);
+          <div className="flex flex-wrap items-end gap-3 rounded-xl border border-[#e4e7ec] bg-white p-3">
+            <label className="min-w-[220px] flex-1 text-xs font-medium text-[#344054]">Find product or ASIN
+              <input value={recoverySearch} onChange={(event) => setRecoverySearch(event.target.value)} placeholder="Search title, ASIN, listing ID" className="mt-1 w-full rounded-lg border border-[#d0d5dd] px-3 py-2 text-sm" />
+            </label>
+            <label className="text-xs font-medium text-[#344054]">Review filter
+              <select value={recoveryQueueFilter} onChange={(event) => setRecoveryQueueFilter(event.target.value)} className="mt-1 block rounded-lg border border-[#d0d5dd] bg-white px-3 py-2 text-sm">
+                <option value="priority">Priority order</option><option value="active">Unarchived drafts</option><option value="exact">Exact page ASIN</option><option value="uncertain">Uncertain identity</option><option value="ready_to_review">Candidates selectable for review</option><option value="retry">Retry eligible</option><option value="attached">Already attached</option>
+              </select>
+            </label>
+            <Button size="sm" variant="outline" disabled={!recoveryQueue.length || bulkRecoveryBusy || selectedRecoveryCandidates.length >= 20} onClick={() => {
+              const keys = recoveryQueue.flatMap(({ job, candidates }) => candidates.filter((row) => row.identity.canAttach && !row.candidate.attached_to_listing && row.candidate.operator_state !== 'rejected').map((row) => `${job.id}:${row.index}`));
+              setSelectedRecoveryCandidates((current) => Array.from(new Set([...current, ...keys])).slice(0, 20));
+            }}>Select visible attachable (max 20)</Button>
+            <Button size="sm" disabled={!selectedRecoveryRows.length || selectedRecoveryRows.length > 20 || bulkRecoveryBusy} onClick={attachSelectedRecoveryCandidates}>{bulkRecoveryBusy ? 'Adding references…' : `Add selected as pending references (${selectedRecoveryRows.length})`}</Button>
+            <span className="text-xs text-[#667085]">{recoveryQueue.length} jobs shown · {selectedRecoveryRows.length} valid selections</span>
+          </div>
+          {recoveryQueue.length ? recoveryQueue.map(({ job, candidates, exactCount }) => <div key={job.id} className="rounded-xl border border-[#e4e7ec] bg-white p-4">
+            <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-[220px] flex-1">
+                <p className="font-semibold text-[#101828]">{job.listing?.title || job.title_hint || job.asin} <span className="text-xs font-normal text-[#667085]">· requested ASIN {job.asin}</span></p>
+                <p className="mt-1 text-xs text-[#667085]">{job.listing ? `Listing #${job.listing.id} · ${job.listing.status} · ${job.listing.gallery_count} gallery item(s)` : 'No linked listing'} · Recovery: {job.status} · Attempts: {job.attempts} · {exactCount} exact page-ASIN candidate(s) · rights unverified</p>
+              </div>
+              <div className="flex flex-wrap gap-3 text-xs">
+                {job.listing_id ? <Link className="text-blue-700 underline" href={`/listings/${job.listing_id}`}>Open listing editor</Link> : null}
+                {['pending_authorization', 'manual_review_required', 'unavailable'].includes(job.status) && job.attempts < 4 ? <Button size="sm" variant="outline" onClick={async () => { try { await retryVineImageRecoveryJob(job.id); await loadImageRecoveryJobs(); toast.success('Recovery request queued for its bounded retry.'); } catch (error) { toast.error(error.message || 'Could not queue retry.'); } }}>Retry eligible job</Button> : null}
+              </div>
+            </div>
+            {job.last_error ? <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">{job.last_error}</p> : null}
+            {job.listing?.ebay_blockers?.length ? <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2"><p className="text-xs font-semibold text-amber-900">Stored eBay blockers ({job.listing.ebay_readiness})</p>{job.listing.ebay_blockers.map((blocker, index) => <p key={`${blocker.code}-${index}`} className="mt-1 text-xs text-amber-900">{blocker.code ? `${blocker.code}: ` : ''}{blocker.message}</p>)}</div> : job.listing?.ebay_readiness && job.listing.ebay_readiness !== 'not_checked' ? <p className="mb-3 text-xs text-[#667085]">Stored eBay readiness: {job.listing.ebay_readiness}; refresh preflight in the editor before publication.</p> : null}
+            {candidates.length ? <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{candidates.map(({ candidate, index, identity }) => {
+              const selectionKey = `${job.id}:${index}`;
+              const canSelect = identity.canAttach && !candidate.attached_to_listing && candidate.operator_state !== 'rejected' && !!job.listing_id;
+              const evidence = candidate.identity_evidence || {};
+              const pageTitle = evidence.source_page_title || evidence.manufacturer_title || candidate.source_title;
+              const variant = evidence.selected_variant || evidence.gallery_source_evidence?.selected_variant || evidence.variant || evidence.variant_identity || candidate.variant_evidence;
+              const evidenceNote = evidence.reason || evidence.caution || evidence.identity_caution;
+              const pageUrl = candidate.source_page_url || job.page_evidence?.source_url;
+              const matchLabel = identity.identityClass === 'exact_page_asin' ? 'Exact page ASIN match' : identity.identityClass === 'different_page_asin_review' ? 'Different page ASIN · manual variant review' : 'Page ASIN not established';
               return <div key={`${candidate.image_id}-${index}`} className="rounded-lg border border-[#eaecf0] p-2">
-              <img src={toThumbnailImageUrl(candidate.storage_path, 240, 240)} alt={`Amazon gallery candidate ${index + 1} for ${job.asin}`} className="h-40 w-full rounded-md bg-slate-50 object-contain" />
-              <p className={`mt-2 text-xs ${identity.tone === 'warning' ? 'text-amber-800' : 'text-[#475467]'}`}>{identity.message}</p>
-              {candidate.attached_to_listing ? <p className="mt-2 text-xs font-medium text-emerald-700">Added to draft as a pending reference</p> : candidate.operator_state === 'rejected' ? <p className="mt-2 text-xs font-medium text-slate-500">Rejected; candidate file retained</p> : <div className="mt-2 flex gap-2">{job.listing_id ? <Button size="sm" variant="outline" disabled={busyAction !== '' || !identity.canAttach} onClick={() => reviewRecoveryCandidate(job, index, 'attach')}>Add to draft for review</Button> : <span className="text-xs text-amber-800">No linked listing; candidate remains safely queued.</span>}<Button size="sm" variant="ghost" disabled={busyAction !== ''} onClick={() => reviewRecoveryCandidate(job, index, 'reject')}>Reject</Button></div>}
-            </div>;
-            })}</div> : null}
-          </div>)}
+                <div className="mb-2 flex items-center justify-between gap-2"><label className={`flex items-center gap-2 text-xs font-medium ${canSelect ? 'text-[#344054]' : 'text-[#98a2b3]'}`}><input type="checkbox" checked={selectedRecoveryCandidates.includes(selectionKey)} disabled={!canSelect || bulkRecoveryBusy} onChange={(event) => setSelectedRecoveryCandidates((current) => event.target.checked ? Array.from(new Set([...current, selectionKey])).slice(0, 20) : current.filter((key) => key !== selectionKey))} />Select for review</label><span className="rounded-full bg-slate-100 px-2 py-1 text-[10px] font-semibold text-slate-700">{candidate.operator_state || 'pending review'}</span></div>
+                <img src={toThumbnailImageUrl(candidate.storage_path, 240, 240)} alt={`Candidate ${index + 1} for requested ASIN ${job.asin}`} className="h-40 w-full rounded-md bg-slate-50 object-contain" />
+                <p className={`mt-2 text-xs font-semibold ${identity.tone === 'warning' ? 'text-amber-800' : 'text-emerald-800'}`}>{matchLabel}</p>
+                <p className={`mt-1 text-xs ${identity.tone === 'warning' ? 'text-amber-800' : 'text-[#475467]'}`}>{identity.message}</p>
+                <dl className="mt-2 space-y-1 text-[11px] text-[#667085]">
+                  <div><dt className="inline font-semibold">Page ASIN: </dt><dd className="inline">{identity.pageAsin || 'not recorded'}</dd></div>
+                  {pageTitle ? <div><dt className="inline font-semibold">Page/product title: </dt><dd className="inline">{String(pageTitle)}</dd></div> : null}
+                  {variant ? <div><dt className="inline font-semibold">Variant evidence: </dt><dd className="inline">{typeof variant === 'string' ? variant : JSON.stringify(variant)}</dd></div> : null}
+                  {evidenceNote ? <div><dt className="inline font-semibold">Evidence note: </dt><dd className="inline">{String(evidenceNote)}</dd></div> : null}
+                  <div><dt className="inline font-semibold">File SHA-256: </dt><dd className="inline">{candidate.sha256 ? `${candidate.sha256.slice(0, 16)}…` : 'not recorded'}</dd></div>
+                  <div><dt className="inline font-semibold">Rights: </dt><dd className="inline">unverified · reference only</dd></div>
+                </dl>
+                {pageUrl ? <a className="mt-2 inline-block text-xs text-blue-700 underline" href={pageUrl} target="_blank" rel="noreferrer">Inspect source page</a> : null}
+                {candidate.operator_state === 'rejected' ? <p className="mt-2 text-xs font-medium text-slate-500">Rejected; candidate and source media are retained for audit.</p> : candidate.attached_to_listing ? <div className="mt-2 flex flex-wrap items-center gap-2"><p className="text-xs font-medium text-emerald-700">Attached as a pending reference; existing approved gallery was preserved.</p><Button size="sm" variant="ghost" disabled={busyAction !== '' || bulkRecoveryBusy} onClick={() => reviewRecoveryCandidate(job, index, 'reject')}>Reject candidate</Button></div> : <div className="mt-2 flex gap-2">{job.listing_id ? <Button size="sm" variant="outline" disabled={busyAction !== '' || bulkRecoveryBusy || !identity.canAttach} onClick={() => reviewRecoveryCandidate(job, index, 'attach')}>Add to draft for review</Button> : <span className="text-xs text-amber-800">No linked listing; candidate remains queued.</span>}<Button size="sm" variant="ghost" disabled={busyAction !== '' || bulkRecoveryBusy} onClick={() => reviewRecoveryCandidate(job, index, 'reject')}>Reject</Button></div>}
+                {candidate.attached_to_listing && candidate.operator_state !== 'rejected' ? <p className="mt-2 text-[11px] text-[#667085]">Use the listing editor to manage gallery order. A reference stays excluded from publishable media until its separate eligibility requirements pass.</p> : null}
+              </div>;
+            })}</div> : <p className="text-xs text-[#667085]">No candidate images saved yet.</p>}
+          </div>) : <p className="rounded-xl border border-dashed border-[#d0d5dd] p-6 text-sm text-[#667085]">No jobs match this search or filter.</p>}
         </div>}
       </CollapsiblePanel>
       <CollapsiblePanel
