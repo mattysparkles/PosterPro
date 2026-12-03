@@ -40,6 +40,31 @@ def test_machine_owned_google_copy_is_requeued_when_thin_but_operator_copy_is_pr
     assert _needs_description_enrichment("A" * 220, source_type="intake_head_slate", source_metadata={}) is False
 
 
+def test_worker_backlog_summary_uses_sql_counts_without_catalog_readiness_loop(db_session, monkeypatch):
+    user = User(email="worker-summary-fast-path@example.com")
+    db_session.add(user)
+    db_session.flush()
+    db_session.add_all([
+        Listing(user_id=user.id, source_type="intake_head_slate", title="Queued", processing_state="queued"),
+        Listing(user_id=user.id, source_type="amazon_vine", title="Retry", processing_state="retry"),
+        Listing(user_id=user.id, source_type="media_inventory_recovery", title="Attention", processing_state="needs_attention"),
+    ])
+    db_session.flush()
+
+    def unexpected_canonical_readiness(_listing):
+        raise AssertionError("worker telemetry must not recompute readiness for every catalog row")
+
+    monkeypatch.setattr("app.services.listing_processing.canonical_listing_readiness", unexpected_canonical_readiness)
+    summary = ListingProcessingService().backlog_summary(
+        db_session, user_id=user.id, include_canonical=False
+    )
+    assert summary["total"] == 3
+    assert summary["queued"] == 1
+    assert summary["retrying"] == 1
+    assert summary["needs_attention"] == 1
+    assert summary["canonical_queue"] == {}
+
+
 def test_completion_hydrates_alternate_ask_and_blocks_missing_price(db_session):
     user = User(email="review-price-invariant@example.com")
     db_session.add(user)

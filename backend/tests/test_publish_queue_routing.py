@@ -28,3 +28,17 @@ def test_intake_tasks_route_to_consumed_queues_not_unserved_default():
         "reconcile_retroactive_intake_boundaries",
     ):
         assert routes[task_name]["queue"] == "posterpro-inventory"
+
+
+def test_inventory_beat_schedule_uses_bounded_nonoverlapping_google_passes():
+    schedule = celery_app.conf.beat_schedule
+    inventory_passes = {
+        key: entry for key, entry in schedule.items()
+        if entry.get("task") == "resume_incomplete_listings"
+    }
+    assert set(inventory_passes) == {
+        "resume-google-intake-every-5m",
+        "resume-google-recovery-processing-every-15m",
+    }
+    assert inventory_passes["resume-google-intake-every-5m"]["args"][1] == 2
+    assert inventory_passes["resume-google-recovery-processing-every-15m"]["args"][1] == 1

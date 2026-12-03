@@ -557,10 +557,120 @@ class ListingProcessingService:
         self.photo_enrichment = PhotoEnrichmentService()
         self.vine_service = VineImportService()
 
-    def backlog_summary(self, db: Session, *, user_id: int | None = None) -> dict[str, Any]:
+    def backlog_summary(
+        self,
+        db: Session,
+        *,
+        user_id: int | None = None,
+        include_canonical: bool = True,
+    ) -> dict[str, Any]:
         query = select(Listing).where(Listing.source_type.in_(sorted(TARGET_SOURCE_TYPES)), _not_archived_listing())
         if user_id is not None:
             query = query.where(Listing.user_id == user_id)
+        if not include_canonical:
+            # Worker results are operational telemetry, not the interactive
+            # review queue.  Computing canonical readiness for every listing
+            # here made each bounded 1–5 item worker pass hydrate the entire
+            # catalog and repeatedly evaluate marketplace gates.  Keep the
+            # worker summary equivalent for its persisted state counters using
+            # SQL aggregates; user-facing callers retain canonical counts.
+            base = select(Listing).where(Listing.source_type.in_(sorted(TARGET_SOURCE_TYPES)), _not_archived_listing())
+            if user_id is not None:
+                base = base.where(Listing.user_id == user_id)
+            rows = db.execute(
+                select(
+                    Listing.source_type,
+                    Listing.processing_state,
+                    func.count(Listing.id),
+                ).where(
+                    Listing.source_type.in_(sorted(TARGET_SOURCE_TYPES)),
+                    _not_archived_listing(),
+                    *([Listing.user_id == user_id] if user_id is not None else []),
+                ).group_by(Listing.source_type, Listing.processing_state)
+            ).all()
+            summary = {
+                "queued": 0, "processing": 0, "retrying": 0, "needs_attention": 0,
+                "complete_with_blockers": 0, "blocked": 0, "failed": 0, "complete": 0,
+                "needs_review": int(db.execute(
+                    select(func.count(Listing.id)).where(
+                        Listing.source_type.in_(sorted(TARGET_SOURCE_TYPES)),
+                        _not_archived_listing(), Listing.needs_review.is_(True),
+                        *([Listing.user_id == user_id] if user_id is not None else []),
+                    )
+                ).scalar_one()),
+                "total": 0, "oldest_queued": None, "last_success_at": None,
+                "source_breakdown": defaultdict(int), "stale_processing": 0,
+                "blocker_breakdown": defaultdict(int), "canonical_queue": {},
+                "canonical_blocker_breakdown": [],
+            }
+            for source_type, raw_state, count in rows:
+                state = str(raw_state or PROCESSING_QUEUED).strip().lower()
+                count = int(count)
+                summary["total"] += count
+                summary["source_breakdown"][str(source_type or "unknown").strip().lower()] += count
+                if state == PROCESSING_PROCESSING:
+                    summary["processing"] += count
+                elif state == PROCESSING_RETRY:
+                    summary["retrying"] += count
+                elif state in {PROCESSING_BLOCKED, PROCESSING_NEEDS_ATTENTION}:
+                    summary["needs_attention"] += count
+                elif state == PROCESSING_COMPLETE:
+                    summary["complete"] += count
+                elif state == "failed":
+                    summary["failed"] += count
+                else:
+                    summary["queued"] += count
+            if summary["complete"]:
+                summary["complete_with_blockers"] = int(db.execute(
+                    select(func.count(Listing.id)).where(
+                        Listing.source_type.in_(sorted(TARGET_SOURCE_TYPES)),
+                        _not_archived_listing(), Listing.processing_state == PROCESSING_COMPLETE,
+                        Listing.processing_blocking_reason.is_not(None),
+                        *([Listing.user_id == user_id] if user_id is not None else []),
+                    )
+                ).scalar_one())
+            blocker_rows = db.execute(
+                select(Listing.processing_blocking_reason, func.count(Listing.id)).where(
+                    Listing.source_type.in_(sorted(TARGET_SOURCE_TYPES)), _not_archived_listing(),
+                    Listing.processing_state.in_([PROCESSING_BLOCKED, PROCESSING_NEEDS_ATTENTION, "failed", PROCESSING_COMPLETE]),
+                    Listing.processing_blocking_reason.is_not(None),
+                    *([Listing.user_id == user_id] if user_id is not None else []),
+                ).group_by(Listing.processing_blocking_reason)
+            ).all()
+            summary["blocker_breakdown"] = [
+                {"reason": str(reason), "count": int(count)}
+                for reason, count in sorted(blocker_rows, key=lambda row: (-int(row[1]), str(row[0])))
+            ]
+            oldest = db.execute(
+                select(func.min(Listing.updated_at)).where(
+                    Listing.source_type.in_(sorted(TARGET_SOURCE_TYPES)), _not_archived_listing(),
+                    Listing.processing_state.in_([PROCESSING_QUEUED, PROCESSING_RETRY]),
+                    *([Listing.user_id == user_id] if user_id is not None else []),
+                )
+            ).scalar_one()
+            last_success = db.execute(
+                select(func.max(Listing.processing_last_success_at)).where(
+                    Listing.source_type.in_(sorted(TARGET_SOURCE_TYPES)), _not_archived_listing(),
+                    *([Listing.user_id == user_id] if user_id is not None else []),
+                )
+            ).scalar_one()
+            summary["oldest_queued"] = oldest.isoformat() if oldest else None
+            summary["last_success_at"] = last_success.isoformat() if last_success else None
+            summary["source_breakdown"] = dict(summary["source_breakdown"])
+            now = _now()
+            summary["stale_processing"] = int(db.execute(
+                select(func.count(Listing.id)).where(
+                    Listing.source_type.in_(sorted(TARGET_SOURCE_TYPES)), _not_archived_listing(),
+                    Listing.processing_state == PROCESSING_PROCESSING,
+                    Listing.processing_lease_expires_at.is_not(None), Listing.processing_lease_expires_at < now,
+                    *([Listing.user_id == user_id] if user_id is not None else []),
+                )
+            ).scalar_one())
+            aware_last_success = _ensure_aware(last_success) if last_success else None
+            summary["stalled"] = bool(summary["queued"] or summary["processing"] or summary["retrying"]) and (
+                aware_last_success is None or (now - aware_last_success) > timedelta(minutes=30)
+            )
+            return summary
         rows = db.execute(query).scalars().all()
 
         summary = {
@@ -1478,7 +1588,7 @@ class ListingProcessingService:
         # Claims are committed per-listing in the helper, but this final commit
         # ensures any lingering event rows or notifications are durable.
         db.commit()
-        summary = self.backlog_summary(db, user_id=user_id)
+        summary = self.backlog_summary(db, user_id=user_id, include_canonical=False)
         summary.update(
             {
                 "processed": len(results),
@@ -1574,7 +1684,7 @@ class ListingProcessingService:
                     db.add(fresh)
             processed.append({"listing_id": listing.id, **result})
         db.commit()
-        summary = self.backlog_summary(db, user_id=user_id)
+        summary = self.backlog_summary(db, user_id=user_id, include_canonical=False)
         summary.update(
             {
                 "processed": len(processed),
@@ -1664,7 +1774,7 @@ class ListingProcessingService:
                     db.add(fresh)
             processed.append({"listing_id": listing.id, "reviewability_class": reviewability.get("reviewability_class"), **result})
         db.commit()
-        summary = self.backlog_summary(db, user_id=user_id)
+        summary = self.backlog_summary(db, user_id=user_id, include_canonical=False)
         summary.update(
             {
                 "processed": len(processed),

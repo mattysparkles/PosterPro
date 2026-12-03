@@ -165,22 +165,15 @@ celery_app.conf.update(
             "task": "resume_waiting_ai_work",
             "schedule": crontab(minute="*"),
         },
-        # Keep queued historical/Vine enrichment resumable without requiring
-        # the operator to revisit the UI.  The worker task is deliberately
-        # bounded; each listing is claimed with its own lease and failures are
-        # isolated, so a large catalog cannot monopolize the queue.
-        "resume-listing-backlog-every-5m": {
+        # Keep the single inventory worker responsive. A previous schedule
+        # ran a broad catalog pass every 5m plus intake and recovery passes;
+        # each pass summarized all 2k+ listings and saturated the worker with
+        # 60+ expensive scans/hour. Vine has its own queue; process Google
+        # slate drafts in a small, bounded pass instead.
+        "resume-google-intake-every-5m": {
             "task": "resume_incomplete_listings",
             "schedule": crontab(minute="*/5"),
-            "args": [None, 5, False],
-        },
-        # Fresh, clean slate intake is the revenue-priority lane. It gets the
-        # first bounded claim each minute; legacy recovery remains durable but
-        # cannot consume every singleton-worker slot ahead of new inventory.
-        "resume-google-intake-every-minute": {
-            "task": "resume_incomplete_listings",
-            "schedule": crontab(minute="*"),
-            "args": [None, 5, False, ["intake_head_slate"]],
+            "args": [None, 2, False, ["intake_head_slate"]],
         },
         # Adds real external asking-comparable provenance to a small number of
         # unreviewed Google timeline drafts. It never changes a listing price
@@ -194,9 +187,9 @@ celery_app.conf.update(
         # It must not depend on a browser session or on a human invoking the
         # generic backfill endpoint.  The processing service atomically leases
         # one listing at a time and applies recovery-group ordering.
-        "resume-google-recovery-processing-every-5m": {
+        "resume-google-recovery-processing-every-15m": {
             "task": "resume_incomplete_listings",
-            "schedule": crontab(minute="*/5"),
+            "schedule": crontab(minute="*/15"),
             "args": [None, 1, False, ["media_inventory_recovery"]],
         },
         # Capability upgrades must be able to reopen historical Attention
