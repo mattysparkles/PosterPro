@@ -963,6 +963,63 @@ async def test_summary_catalog_batches_marketplace_projection_load_for_queue_cla
 
 
 @pytest.mark.anyio
+async def test_default_vine_catalog_uses_database_pagination(async_client, monkeypatch):
+    register = await async_client.post(
+        "/auth/register",
+        json={"full_name": "Paginated Vine Owner", "email": f"vine-page-{uuid4()}@example.com", "password": "supersecret123"},
+    )
+    assert register.status_code == 201
+    user_id = register.json()["user"]["id"]
+    expected_ids = {
+        seed_bucket_listing(
+            user_id,
+            status=ListingStatus.draft,
+            title=f"Vine page product {index:02d}",
+            source_type="amazon_vine",
+            source_metadata={"amazon_evidence": {"asin": f"B00PAGE{index:04d}"}},
+        )
+        for index in range(12)
+    }
+    seed_bucket_listing(
+        user_id,
+        status=ListingStatus.draft,
+        title="Non-Vine page product",
+        source_type="manual",
+    )
+
+    classified_ids = []
+    original_bucket = listings_routes._listing_bucket
+
+    def record_classification(listing, *args, **kwargs):
+        classified_ids.append(listing.id)
+        return original_bucket(listing, *args, **kwargs)
+
+    monkeypatch.setattr(listings_routes, "_listing_bucket", record_classification)
+    response = await async_client.get(
+        "/listings?page=1&page_size=5&queue=all&source_type=amazon_vine&summary_only=true"
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["total"] == 12
+    assert payload["page_size"] == 5
+    assert len(payload["items"]) == 5
+    assert {row["id"] for row in payload["items"]} <= expected_ids
+    # The row classifier is invoked only by serialization of the requested
+    # page.  Before the fix, it was invoked for every matching listing before
+    # the route sliced that in-memory list.
+    assert len(classified_ids) == 5
+
+    second = await async_client.get(
+        "/listings?page=2&page_size=5&queue=all&source_type=amazon_vine&summary_only=true"
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["total"] == 12
+    assert len(second.json()["items"]) == 5
+    assert not ({row["id"] for row in payload["items"]} & {row["id"] for row in second.json()["items"]})
+
+
+@pytest.mark.anyio
 async def test_attention_queue_separates_capability_policy_reconciliation_and_retry(async_client):
     register = await async_client.post(
         "/auth/register",

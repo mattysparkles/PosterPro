@@ -2352,12 +2352,13 @@ def get_listings(
     normalized_marketplace = str(marketplace or "").strip().lower()
     normalized_readiness = str(readiness or "").strip().lower()
     needs_python_filtering = (
-        # The lifecycle classifier includes canonical readiness, retries,
-        # stale-blocker cleanup and capability/policy routing.  A SQL-only
-        # aggregate cannot approximate those rules without producing badge
-        # counts that disagree with the exact Needs Attention tab.
-        (normalized_queue in {"", "all"} and (page is not None or page_size is not None))
-        or
+        # Keep the ordinary Catalog path database-paginated. Running the
+        # canonical Python classifier across every matching listing before
+        # slicing the requested page made a 25-row request hydrate the entire
+        # inventory and its marketplace projections. Destination and
+        # lifecycle queues still use the exact Python classifier below; the
+        # unfiltered catalog uses the established SQL bucket expression for
+        # its summary counts and classifies only the bounded page.
         (normalized_marketplace and normalized_marketplace != "all")
         or (normalized_readiness and normalized_readiness != "all")
         or normalized_queue in {"drafts", "ready", "review", "needs_attention", "published", "failed", "processing"}
