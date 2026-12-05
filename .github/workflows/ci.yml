@@ -99,6 +99,23 @@ jobs:
         if: failure() && hashFiles('.ci-results/backend.log') != ''
         run: tail -n 250 .ci-results/backend.log
 
+      - name: Publish redacted backend failure excerpt
+        if: failure() && hashFiles('.ci-results/backend.log') != ''
+        run: |
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          lines = Path('.ci-results/backend.log').read_text(errors='replace').splitlines()[-100:]
+          excerpt = '\n'.join(lines)[-12000:]
+          excerpt = re.sub(r'(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+', r'\1[REDACTED]', excerpt)
+          excerpt = re.sub(r'(?i)(access_token|refresh_token|client_secret|password|api[_-]?key)([\"\'=:\s]+)[^\s,\";]+', r'\1\2[REDACTED]', excerpt)
+          excerpt = re.sub(r'(postgres(?:ql)?://[^:/\s]+:)[^@/\s]+(@)', r'\1[REDACTED]\2', excerpt)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('### Backend regression failure excerpt (redacted, bounded)\n\n```text\n')
+              summary.write(excerpt)
+              summary.write('\n```\n')
+          PY
+
       - name: Bridge account authorization and gallery collection tests
         shell: bash
         run: |
