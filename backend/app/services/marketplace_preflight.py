@@ -604,6 +604,9 @@ class MarketplacePreflightService:
         destination_image_blocker_codes = {
             "EBAY_IMAGES_MISSING", "EBAY_IMAGE_URL_INVALID", "EBAY_REFERENCE_ONLY_IMAGES",
             "FACEBOOK_PHOTOS_MISSING", "MERCARI_SELLER_PHOTO_REQUIRED",
+            # Destination form selection is a submission gate. It does not
+            # prevent preparing the rest of the listing draft.
+            "FACEBOOK_CATEGORY_REVIEW_REQUIRED",
         }
         submission_blockers = [issue for issue in blockers if str(issue.get("code") or "").upper() in destination_image_blocker_codes]
         preparation_blockers = [
@@ -832,12 +835,33 @@ class MarketplacePreflightService:
         payload.update({"category_hint": decision.category, "facebook_category": decision.category, "category_source": decision.source, "category_confidence": decision.confidence, "category_supports_shipping": decision.supports_shipping})
         blockers: list[dict[str, Any]] = []
         warnings: list[dict[str, Any]] = []
+        category_mapping = payload.get("marketplace_category_mapping") if isinstance(payload.get("marketplace_category_mapping"), dict) else {}
+        category_mapping_confirmed = bool(
+            category_mapping
+            and category_mapping.get("verification_status") == "operator_confirmed"
+            and category_mapping.get("terminal_status") == "terminal"
+            and category_mapping.get("publishability_status") == "publishable"
+            and category_mapping.get("staleness_status") == "fresh"
+            and str(category_mapping.get("category_path") or "").strip()
+        )
         if not payload.get("title"):
             blockers.append(_issue("FACEBOOK_TITLE_MISSING", "Facebook title is missing.", field="title", fix_hint="Add a concise title that names the actual item."))
         if not payload.get("price"):
             blockers.append(_issue("FACEBOOK_PRICE_MISSING", "Facebook price is missing.", field="listing_price", fix_hint="Apply pricing before handing this listing off."))
         if not payload.get("category_hint"):
             blockers.append(_issue("FACEBOOK_CATEGORY_MISSING", "Facebook category is missing.", field="category_id", fix_hint="Choose a category suggestion or enter a category hint."))
+        elif not category_mapping_confirmed:
+            # A semantic category hint is useful for preparing a draft, but it
+            # is not evidence that the matching leaf exists in the current
+            # Facebook Marketplace seller form. Keep the draft data-ready and
+            # require an exact, operator-confirmed destination mapping before
+            # an assisted workflow can submit it.
+            blockers.append(_issue(
+                "FACEBOOK_CATEGORY_REVIEW_REQUIRED",
+                "The suggested Facebook category has not been confirmed as a current Marketplace leaf.",
+                field="marketplace_data.marketplace_category_mappings.facebook",
+                fix_hint="Review the category in Facebook's current seller form, select the exact leaf, and save the verified mapping before submission.",
+            ))
         if listing_is_shippable(listing) and not listing_is_explicitly_local_only(listing) and not decision.supports_shipping:
             blockers.append(_issue("FACEBOOK_NO_SHIPPING_COMPATIBLE_CATEGORY", "No evidence-backed Facebook category supports shipping for this shippable item.", field="category_id", fix_hint="Add verified product details or explicitly mark the item local-pickup-only."))
         if not payload.get("description"):
@@ -867,6 +891,9 @@ class MarketplacePreflightService:
                 "category_source": payload.get("category_source"),
                 "category_confidence": payload.get("category_confidence"),
                 "supports_shipping": payload.get("category_supports_shipping"),
+                "mapping_status": "operator_confirmed_current_leaf" if category_mapping_confirmed else "suggestion_requires_live_form_review",
+                "category_id": category_mapping.get("category_id"),
+                "taxonomy_version": category_mapping.get("taxonomy_version"),
             },
         }
 

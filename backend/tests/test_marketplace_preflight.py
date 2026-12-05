@@ -1315,6 +1315,98 @@ def test_facebook_connection_block_does_not_mean_listing_data_is_unprepared(db_s
     assert api_result.execution_status == "blocked"
 
 
+def test_facebook_semantic_category_stays_draft_ready_but_blocks_submission_until_leaf_confirmed(db_session):
+    user = User(email="facebook-category-evidence@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        status=ListingStatus.draft,
+        title="Bluetooth security camera",
+        description="Boxed Bluetooth security camera with mounting hardware.",
+        listing_price=39.99,
+        quantity=1,
+        condition="New",
+        category_suggestion="Tools > Vacuums",
+        marketplace_data={},
+        listing_images=[{
+            "storage_path": "/media/camera.jpg",
+            "source_platform": "photo_intake",
+            "operator_state": "approved",
+            "is_reference": False,
+            "metadata": {"provenance": "seller_photographed"},
+        }],
+    )
+    db_session.add(listing)
+    db_session.flush()
+    service = MarketplacePreflightService()
+    result = service._build_facebook_preflight(
+        db_session,
+        listing,
+        {"actual_image_count": 1, "manual_photo_needed": False},
+        {},
+    )
+
+    assert result["payload_preview"]["category_hint"]
+    assert "FACEBOOK_CATEGORY_REVIEW_REQUIRED" in {item["code"] for item in result["blockers"]}
+    assert result["category_summary"]["mapping_status"] == "suggestion_requires_live_form_review"
+
+    listing.marketplace_data = {"marketplace_category_mappings": {"facebook": {
+        "category_path": "Home Improvement > Tools > Shop Vacuums",
+        "verification_status": "operator_confirmed",
+        "terminal_status": "terminal",
+        "publishability_status": "publishable",
+        "staleness_status": "fresh",
+        "taxonomy_version": "facebook-seller-form-account-2-2026-12",
+    }}}
+    confirmed = service._build_facebook_preflight(
+        db_session,
+        listing,
+        {"actual_image_count": 1, "manual_photo_needed": False},
+        {},
+    )
+    assert "FACEBOOK_CATEGORY_REVIEW_REQUIRED" not in {item["code"] for item in confirmed["blockers"]}
+    assert confirmed["category_summary"]["mapping_status"] == "operator_confirmed_current_leaf"
+
+
+def test_facebook_unconfirmed_category_is_submission_blocker_not_draft_preparation_blocker(db_session, monkeypatch):
+    user = User(email="facebook-category-preparation@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        status=ListingStatus.draft,
+        title="Bluetooth security camera",
+        description="A boxed Bluetooth security camera.",
+        listing_price=29.99,
+        quantity=1,
+        condition="New",
+        marketplace_data={},
+        listing_images=[{"storage_path": "/media/camera.jpg", "operator_state": "approved", "is_reference": False}],
+    )
+    db_session.add(listing)
+    db_session.flush()
+    service = MarketplacePreflightService()
+    monkeypatch.setattr("app.services.marketplace_preflight.summarize_listing_readiness", lambda **_kwargs: {
+        "actual_image_count": 1, "manual_photo_needed": False, "ready_for_publish": True,
+    })
+    monkeypatch.setattr("app.services.marketplace_preflight.compute_listing_quality_summary", lambda *_args, **_kwargs: {"status": "ready"})
+    monkeypatch.setattr("app.services.marketplace_preflight.canonical_listing_readiness", lambda *_args, **_kwargs: {
+        "canonical_product_complete": True, "canonical_blocking_reasons": [],
+        "blocking_reasons": [], "publishable": False, "destination_preflight_pending": False,
+    })
+    monkeypatch.setattr(service, "_base_blockers", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(service, "_base_warnings", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr("app.services.marketplace_preflight.availability_for_listing", lambda *_args, **_kwargs: {"tracked": False})
+
+    result = service.preflight_listing(db_session, listing, "facebook")
+
+    assert result["preparation_status"] == "ready"
+    assert result["data_ready"] is True
+    assert "FACEBOOK_CATEGORY_REVIEW_REQUIRED" in {item["code"] for item in result["submission_blockers"]}
+    assert result["authorized_publishing_ready"] is False
+
+
 def test_facebook_first_supervised_publish_does_not_require_prior_live_listing(db_session):
     from app.services.marketplace_preflight import _facebook_publish_capability
 
