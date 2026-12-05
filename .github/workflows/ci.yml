@@ -205,5 +205,6 @@ jobs:
         with:
           name: posterpro-ci-failure-${{ github.sha }}
           path: .ci-results/
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
