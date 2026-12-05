@@ -74,6 +74,8 @@ jobs:
             backend/tests/test_marketplace_bridge_connect_sessions.py \
             backend/tests/test_marketplace_job_summaries.py \
             backend/tests/test_marketplace_job_recovery.py \
+            backend/tests/test_publish_queue_routing.py \
+            backend/tests/test_listing_processing_backfill.py::test_worker_backlog_summary_uses_sql_counts_without_catalog_readiness_loop \
             backend/tests/test_marketplace_publish_paths.py \
             backend/tests/test_marketplace_import_paths.py \
             backend/tests/test_marketplace_category_suggestions.py \
@@ -92,6 +94,10 @@ jobs:
             backend/tests/test_vine_import.py \
             backend/tests/test_vine_image_recovery_workers.py \
             -q --junitxml=.ci-results/backend-junit.xml 2>&1 | tee .ci-results/backend.log
+
+      - name: Show bounded backend test failure context
+        if: failure() && hashFiles('.ci-results/backend.log') != ''
+        run: tail -n 250 .ci-results/backend.log
 
       - name: Bridge account authorization and gallery collection tests
         shell: bash
