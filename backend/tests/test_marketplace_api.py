@@ -168,6 +168,15 @@ def stamp_current_ebay_review_preflight(listing: Listing) -> None:
     data = dict(listing.marketplace_data or {})
     data["targets"] = ["ebay"]
     data.setdefault("pricing_analysis", {"provenance": "sold_comps", "comp_count_used": 3, "price_confidence": 0.8})
+    # Keep the execution payload stable across the fixture and request sessions;
+    # the listing owner's account settings are deliberately not part of this test.
+    data["ebay_shipping_policy_settings"] = {
+        "marketplace_id": "EBAY_US",
+        "price_tier_policy_ids": {"under_25": "266212013013", "at_or_above_25": "260642879013"},
+        "buyer_paid_flat_amount": 8.49,
+        "shipping_service_code": "USPSParcel",
+        "handling_time_days": 4,
+    }
     data["marketplace_preflight"] = {"by_marketplace": {"ebay": row}}
     listing.marketplace_data = data
     build_marketplace_payload(listing, "ebay")
@@ -1299,14 +1308,7 @@ async def test_all_queue_excludes_sold_archived_and_review_requires_publishable_
     cache_db = database_module.SessionLocal()
     try:
         cached_listing = cache_db.get(Listing, active_review)
-        cache_data = dict(cached_listing.marketplace_data or {})
-        cache_root = dict(cache_data.get("marketplace_preflight") or {})
-        cache_rows = dict(cache_root.get("by_marketplace") or {})
-        cache_row = dict(cache_rows.get("ebay") or {})
-        cache_row["execution_payload_hash"] = compute_payload_hash(build_marketplace_payload(cached_listing, "ebay"))
-        cache_rows["ebay"] = cache_row
-        cache_data["marketplace_preflight"] = {**cache_root, "by_marketplace": cache_rows}
-        cached_listing.marketplace_data = cache_data
+        stamp_current_ebay_review_preflight(cached_listing)
         cache_db.commit()
     finally:
         cache_db.close()

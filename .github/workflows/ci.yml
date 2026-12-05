@@ -62,7 +62,6 @@ jobs:
       - name: Backend regressions and PostgreSQL worker acceptance
         shell: bash
         run: |
-          set -o pipefail
           PYTHONPATH=backend pytest \
             backend/tests/test_startup_schema_compat.py \
             backend/tests/test_auth.py \
@@ -93,67 +92,39 @@ jobs:
             backend/tests/test_vine_category_audit.py \
             backend/tests/test_vine_import.py \
             backend/tests/test_vine_image_recovery_workers.py \
-            -q --junitxml=.ci-results/backend-junit.xml 2>&1 | tee .ci-results/backend.log
+            -q --junitxml=.ci-results/backend-junit.xml > .ci-results/backend.log 2>&1
 
-      - name: Show bounded backend test failure context
-        if: failure() && hashFiles('.ci-results/backend.log') != ''
-        run: tail -n 250 .ci-results/backend.log
-
-      - name: Publish redacted backend failure excerpt
-        if: failure() && hashFiles('.ci-results/backend.log') != ''
-        run: |
-          python - <<'PY'
-          import os, re
-          from pathlib import Path
-          lines = Path('.ci-results/backend.log').read_text(errors='replace').splitlines()[-100:]
-          excerpt = '\n'.join(lines)[-12000:]
-          excerpt = re.sub(r'(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+', r'\1[REDACTED]', excerpt)
-          excerpt = re.sub(r'(?i)(access_token|refresh_token|client_secret|password|api[_-]?key)([\"\'=:\s]+)[^\s,\";]+', r'\1\2[REDACTED]', excerpt)
-          excerpt = re.sub(r'(postgres(?:ql)?://[^:/\s]+:)[^@/\s]+(@)', r'\1[REDACTED]\2', excerpt)
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
-              summary.write('### Backend regression failure excerpt (redacted, bounded)\n\n```text\n')
-              summary.write(excerpt)
-              summary.write('\n```\n')
-          PY
-
-      - name: Annotate redacted backend test failures
+      - name: Annotate allowlisted backend failure identifiers
         if: failure() && hashFiles('.ci-results/backend-junit.xml') != ''
         run: |
           python - <<'PY'
-          import re
           import xml.etree.ElementTree as ET
           from pathlib import Path
           root = ET.parse('.ci-results/backend-junit.xml').getroot()
           cases = []
           for case in root.iter('testcase'):
-              result = next((node for node in case if node.tag in {'failure', 'error'}), None)
-              if result is None:
-                  continue
-              detail = result.get('message') or (result.text or '').strip().splitlines()[0:1]
-              if isinstance(detail, list):
-                  detail = detail[0] if detail else result.tag
-              label = f"{case.get('classname', '')}::{case.get('name', '')}: {detail}"
-              label = re.sub(r'(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+', r'\1[REDACTED]', label)
-              label = re.sub(r'(?i)(access_token|refresh_token|client_secret|password|api[_-]?key)([\"\'=:\s]+)[^\s,\";]+', r'\1\2[REDACTED]', label)
-              label = re.sub(r'(postgres(?:ql)?://[^:/\s]+:)[^@/\s]+(@)', r'\1[REDACTED]\2', label)
-              cases.append(label[:700])
-          for label in cases[:20]:
-              safe = label.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A').replace(':', '%3A').replace(',', '%2C')
+              if any(node.tag in {'failure', 'error'} for node in case):
+                  # Test identifiers are allowlisted metadata; never publish assertion text.
+                  classname = ''.join(c for c in str(case.get('classname', '')) if c.isalnum() or c in '._')[:180]
+                  name = ''.join(c for c in str(case.get('name', '')) if c.isalnum() or c in '._-')[:180]
+                  if classname and name:
+                      cases.append(f'{classname}::{name}')
+          for identifier in cases[:20]:
+              safe = identifier.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A').replace(':', '%3A')
               print(f'::error title=Backend test failure::{safe}')
           if len(cases) > 20:
-              print(f'::warning title=Backend test failures::{len(cases) - 20} additional failure(s) omitted')
+              print(f'::warning title=Backend test failures::{len(cases) - 20} additional failure identifier(s) omitted')
           if not cases:
-              print('::warning title=Backend test failures::JUnit contained no individual failures; inspect the bounded failure artifact.')
+              print('::warning title=Backend test failures::No allowlisted individual failure identifier was available; inspect the authenticated failure artifact.')
           PY
 
       - name: Bridge account authorization and gallery collection tests
         shell: bash
         run: |
-          set -o pipefail
           PYTHONPATH=bridge pytest \
             bridge/tests/test_connect_sessions.py \
             bridge/tests/test_browser_runner_assets.py \
-            -q --junitxml=.ci-results/bridge-junit.xml 2>&1 | tee .ci-results/bridge.log
+            -q --junitxml=.ci-results/bridge-junit.xml > .ci-results/bridge.log 2>&1
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -170,19 +141,17 @@ jobs:
         shell: bash
         working-directory: frontend
         run: |
-          set -o pipefail
-          npm test -- --reporter=verbose 2>&1 | tee ../.ci-results/frontend.log
+          npm test -- --reporter=verbose > ../.ci-results/frontend.log 2>&1
 
       - name: Extension category adapter tests
         shell: bash
         run: |
-          set -o pipefail
           node --test --test-reporter=tap \
             browser-extension/tests/content-adapter.test.js \
             browser-extension/tests/category-traversal.test.js \
             browser-extension/tests/facebook-taxonomy-adapter.test.js \
             browser-extension/tests/facebook-taxonomy-startup.test.js \
-            2>&1 | tee .ci-results/extension.log
+            > .ci-results/extension.log 2>&1
 
       - name: Set deterministic frontend build identity
         run: |
@@ -246,7 +215,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload failure diagnostics
+      - name: Upload private failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
