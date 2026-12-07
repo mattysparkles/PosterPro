@@ -241,6 +241,57 @@ def test_vine_image_recovery_enqueue_is_per_user_asin_idempotent(db_session):
     assert db_session.query(VineImageRecoveryJob).filter_by(user_id=user.id, asin="B000000001").count() == 1
 
 
+def test_vine_image_recovery_jobs_are_idempotent_per_listing_and_support_title_only(db_session):
+    from app.services.vine_image_recovery import enqueue_recovery
+
+    user = User(email=f"vine-title-only-{uuid4()}@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    first_listing = Listing(user_id=user.id, source_type="amazon_vine", title="Brand Model X blue 2-pack")
+    second_listing = Listing(user_id=user.id, source_type="amazon_vine", title="Brand Model X blue 2-pack")
+    title_listing = Listing(user_id=user.id, source_type="amazon_vine", title="Exact product name 4-pack")
+    db_session.add_all([first_listing, second_listing, title_listing])
+    db_session.flush()
+
+    first = enqueue_recovery(db_session, user_id=user.id, asin="B000000099", title_hint=first_listing.title, listing_id=first_listing.id)
+    same = enqueue_recovery(db_session, user_id=user.id, asin="B000000099", title_hint="Updated title", listing_id=first_listing.id)
+    second = enqueue_recovery(db_session, user_id=user.id, asin="B000000099", title_hint=second_listing.title, listing_id=second_listing.id)
+    title_only = enqueue_recovery(db_session, user_id=user.id, asin=None, title_hint=title_listing.title, listing_id=title_listing.id)
+    title_only_again = enqueue_recovery(db_session, user_id=user.id, asin=None, title_hint=title_listing.title, listing_id=title_listing.id)
+    db_session.commit()
+
+    assert first.id == same.id
+    assert first.id != second.id
+    assert first.listing_id == first_listing.id
+    assert second.listing_id == second_listing.id
+    assert title_only.id == title_only_again.id
+    assert title_only.asin is None
+    assert title_only.title_hint == "Exact product name 4-pack"
+
+
+def test_vine_recovery_reconciliation_reopens_bounded_manual_review_job(db_session):
+    from app.services.vine_image_recovery import enqueue_recovery
+
+    user = User(email=f"vine-retry-{uuid4()}@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(user_id=user.id, source_type="amazon_vine", title="Retryable product")
+    db_session.add(listing)
+    db_session.flush()
+    job = VineImageRecoveryJob(
+        user_id=user.id, listing_id=listing.id, asin="B000000098",
+        title_hint=listing.title, status="manual_review_required", attempts=1,
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    resumed = enqueue_recovery(db_session, user_id=user.id, asin=job.asin, title_hint=listing.title, listing_id=listing.id)
+
+    assert resumed.id == job.id
+    assert resumed.status == "pending"
+    assert resumed.next_attempt_at is not None
+
+
 def test_vine_recovery_staging_batch_enqueues_twenty_prime_placeholders_without_publication(db_session):
     user = User(email=f"vine-recovery-batch-{uuid4()}@example.com", role="owner", is_admin=True)
     db_session.add(user)
@@ -274,7 +325,8 @@ def test_vine_recovery_staging_batch_enqueues_twenty_prime_placeholders_without_
     )
 
     assert result == {"eligible": 20, "created": 20, "already_queued": 0,
-                      "has_usable_media": 0, "missing_asin": 0, "archived": 0}
+                      "has_usable_media": 0, "missing_asin": 0,
+                      "title_only_jobs_created": 0, "archived": 0}
     jobs = db_session.query(VineImageRecoveryJob).filter_by(user_id=user.id).all()
     assert len(jobs) == 20
     assert all(job.status == "pending" and job.attempts == 0 for job in jobs)
@@ -3399,13 +3451,15 @@ def test_vine_finalization_recomputes_stale_blockers_before_review_queue(db_sess
     db_session.refresh(listing)
     cached = listing.marketplace_data["marketplace_preflight"]["by_marketplace"]["ebay"]
     assert result["results"][0]["blockers"] == []
-    assert listing.processing_state == "complete"
-    assert listing.needs_review is True
-    assert listing.processing_blocking_reason is None
+    assert listing.processing_state == "retry"
+    assert listing.needs_review is False
+    assert "current check" in listing.processing_blocking_reason
     assert cached["status"] == "ready_with_warnings" and cached["blockers"] == []
     from app.services.canonical_readiness import canonical_listing_readiness
     readiness = canonical_listing_readiness(listing)
-    assert _listing_bucket(listing) == "review", {key: readiness.get(key) for key in ("queue", "blocking_reasons", "canonical_blocking_reasons", "destination_blocking_reasons", "fresh_preflight_ready", "destination_preflight_pending", "reviewable_destinations", "shipping_setup_required")}
+    assert readiness["review_required"] is False
+    assert readiness["destination_preflight_pending"] is True
+    assert _listing_bucket(listing) == "processing"
 
 
 def test_vine_mirror_dimensions_map_amazon_length_to_required_ebay_height(db_session, monkeypatch):
@@ -3455,10 +3509,10 @@ def test_vine_mirror_dimensions_map_amazon_length_to_required_ebay_height(db_ses
     assert listing.item_specifics["Item Height"] == "36 in"
     assert listing.item_specifics["Item Width"] == "24 in"
     assert listing.marketplace_data["ebay_item_specifics_provenance"]["Item Height"] == "amazon_product_dimensions_category_mapping"
-    assert listing.processing_state == "complete" and listing.needs_review is True
+    assert listing.processing_state == "retry" and listing.needs_review is False
 
 
-def test_vine_clean_needs_review_preflight_status_is_not_routed_to_attention():
+def test_vine_stale_or_ineligible_image_preflight_is_not_routed_to_ready_for_approval():
     from datetime import UTC, datetime
     from app.api.routes import _listing_bucket
 
@@ -3500,7 +3554,7 @@ def test_vine_clean_needs_review_preflight_status_is_not_routed_to_attention():
     build_marketplace_payload(listing, "ebay")
     preflight["execution_payload_hash"] = compute_payload_hash(build_marketplace_payload(listing, "ebay"))
 
-    assert _listing_bucket(listing) == "review"
+    assert _listing_bucket(listing) == "processing"
 
 
 def test_vine_discovery_exception_preserves_draft_and_continues_batch(db_session, monkeypatch):
@@ -3741,7 +3795,7 @@ def test_vine_finalization_preserves_prior_non_etv_price_when_amazon_fetch_is_em
     db_session.refresh(listing)
 
     assert result["results"][0]["blockers"] == []
-    assert listing.processing_state == "complete" and listing.needs_review is True
+    assert listing.processing_state == "retry" and listing.needs_review is False
     assert listing.listing_price == 12.5
     pricing = listing.marketplace_data["pricing_analysis"]
     assert pricing["provenance"] == "durable_prior_listing_price_unverified"

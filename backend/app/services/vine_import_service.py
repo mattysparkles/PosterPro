@@ -10,7 +10,7 @@ from difflib import SequenceMatcher
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import func, inspect, or_, select
+from sqlalchemy import String, cast, func, inspect, not_, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -1926,6 +1926,21 @@ class VineImportService:
                         blockers.append(quality_issue)
                 preflight["blockers"] = blockers
                 service.cache_preflight_summary(db, listing, preflight)
+                # Caching the preflight can materialize destination defaults
+                # on legacy rows. Recheck once if that changed the exact
+                # payload; never put a stale hash into the approval queue.
+                from app.services.canonical_readiness import _preflight_payload_matches
+                if not _preflight_payload_matches(preflight, listing):
+                    preflight = service.preflight_listing(db, listing, MarketplaceName.ebay.value)
+                    preflight["marketplace"] = MarketplaceName.ebay.value
+                    blockers = list(preflight.get("blockers") or [])
+                    quality_issue = self._vine_description_issue(listing)
+                    if quality_issue:
+                        blockers.append(quality_issue)
+                    preflight["blockers"] = blockers
+                    if isinstance(preflight.get("readiness_summary"), dict):
+                        listing.readiness_summary = dict(preflight["readiness_summary"])
+                    service.cache_preflight_summary(db, listing, preflight)
                 # Price/missing-price checks stay in the destination preflight
                 # and still block actual publication. Vine's review workflow,
                 # however, deliberately allows an operator to inspect the item
@@ -1962,11 +1977,17 @@ class VineImportService:
                     listing.processing_error_stage = "preflight"
                 else:
                     canonical = canonical_listing_readiness(listing)
-                    if canonical.get("canonical_product_complete"):
+                    if canonical.get("canonical_product_complete") and canonical.get("review_required"):
                         listing.processing_state = "complete"
                         listing.needs_review = True
                         listing.processing_blocking_reason = None
                         listing.processing_error_stage = None
+                    elif canonical.get("canonical_product_complete") and canonical.get("destination_preflight_pending"):
+                        listing.processing_state = "retry"
+                        listing.processing_stage = "quality_validation"
+                        listing.needs_review = False
+                        listing.processing_blocking_reason = "Marketplace preflight needs a current check before this listing can enter Ready for Approval."
+                        listing.processing_error_stage = "preflight"
                     else:
                         listing.processing_state = "retry"
                         listing.needs_review = False
@@ -3464,7 +3485,7 @@ class VineImportService:
         db: Session,
         *,
         user_id: int,
-        since_order_date: date,
+        since_order_date: date | None = None,
         include_archived: bool = False,
         limit: int = 250,
     ) -> dict[str, int]:
@@ -3477,12 +3498,19 @@ class VineImportService:
         """
         rows = db.execute(
             select(Listing, VineImportItem)
-            .join(VineImportItem, (VineImportItem.listing_id == Listing.id) | (VineImportItem.inventory_item_id == Listing.id))
+            .outerjoin(VineImportItem, (VineImportItem.listing_id == Listing.id) | (VineImportItem.inventory_item_id == Listing.id))
             .where(
                 Listing.user_id == user_id,
                 Listing.source_type == "amazon_vine",
-                VineImportItem.order_date.is_not(None),
-                VineImportItem.order_date >= since_order_date,
+                Listing.sold_at.is_(None),
+                Listing.quantity > 0,
+                Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
+                not_(func.coalesce(cast(Listing.custom_labels, String), "").ilike("%archived_vine%")),
+                not_(func.coalesce(cast(Listing.custom_labels, String), "").ilike("%archived_sold%")),
+                *(
+                    [VineImportItem.order_date.is_not(None), VineImportItem.order_date >= since_order_date]
+                    if since_order_date is not None else []
+                ),
             )
             .order_by(Listing.id.asc(), VineImportItem.updated_at.desc(), VineImportItem.id.desc())
         ).all()
@@ -3495,7 +3523,7 @@ class VineImportService:
         from app.services.vine_image_recovery import enqueue_recovery
 
         result = {"eligible": 0, "created": 0, "already_queued": 0, "has_usable_media": 0,
-                  "missing_asin": 0, "archived": 0}
+                  "missing_asin": 0, "title_only_jobs_created": 0, "archived": 0}
         for listing, item in latest.values():
             if not include_archived and self._is_archived_vine_listing(listing):
                 result["archived"] += 1
@@ -3535,24 +3563,29 @@ class VineImportService:
                 result["has_usable_media"] += 1
                 continue
 
-            asin = str(item.asin or (listing.source_metadata or {}).get("asin") or "").strip().upper()
+            source_metadata = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
+            asin = str((item.asin if item else None) or source_metadata.get("asin") or source_metadata.get("amazon_asin") or "").strip().upper()
             if not re.fullmatch(r"[A-Z0-9]{10}", asin):
+                asin = None
+            title_hint = str(listing.title or source_metadata.get("product_name") or (item.product_name if item else "") or "").strip()
+            if not asin and not title_hint:
                 result["missing_asin"] += 1
                 continue
             result["eligible"] += 1
-            before = db.execute(
-                select(VineImageRecoveryJob.id).where(
-                    VineImageRecoveryJob.user_id == user_id,
-                    VineImageRecoveryJob.asin == asin,
-                )
-            ).scalar_one_or_none()
+            existing_query = select(VineImageRecoveryJob.id).where(VineImageRecoveryJob.user_id == user_id)
+            existing_query = existing_query.where(VineImageRecoveryJob.asin == asin) if asin else existing_query.where(
+                VineImageRecoveryJob.asin.is_(None), VineImageRecoveryJob.listing_id == listing.id,
+            )
+            before = db.execute(existing_query).scalar_one_or_none()
             job = enqueue_recovery(
                 db, user_id=user_id, asin=asin,
-                title_hint=listing.title or item.product_name,
+                title_hint=title_hint,
                 listing_id=listing.id,
             )
             if before is None:
                 result["created"] += 1
+                if asin is None:
+                    result["title_only_jobs_created"] += 1
             else:
                 result["already_queued"] += 1
                 # An existing row can have been created before its listing was

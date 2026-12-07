@@ -251,7 +251,12 @@ def _normalized_listing_images(listing: Listing) -> list[dict[str, Any]]:
 
 def _image_summary(listing: Listing, readiness: dict[str, Any]) -> dict[str, Any]:
     listing_images = [image for image in _normalized_listing_images(listing) if isinstance(image, dict)]
-    image_classes = [(image, classify_listing_image(image)) for image in listing_images]
+    image_classes = [(image, classify_listing_image(
+        image,
+        source_type="amazon_vine" if is_verified_amazon_vine_source(listing=listing) else listing.source_type,
+        source_metadata=listing.source_metadata if isinstance(listing.source_metadata, dict) else {},
+        condition=listing.condition or (listing.condition_data or {}).get("condition"),
+    )) for image in listing_images]
     actual_images = [image for image, result in image_classes if result["seller_photographed"]]
     ebay_images = [image for image, result in image_classes if result["ebay_eligible"]]
     pending_actual_images = [image for image in listing_images if not image.get("is_reference") and image.get("operator_state") not in {"approved", "rejected"}]
@@ -287,9 +292,15 @@ def _image_summary(listing: Listing, readiness: dict[str, Any]) -> dict[str, Any
         storage_path = str(image.get("storage_path") or "").strip()
         check = build_check(storage_path)
         all_file_checks.append(check)
-        if classify_listing_image(image)["kind"] in {"catalog", "manufacturer", "internal_reference"}:
+        image_class = classify_listing_image(
+            image,
+            source_type="amazon_vine" if is_verified_amazon_vine_source(listing=listing) else listing.source_type,
+            source_metadata=listing.source_metadata if isinstance(listing.source_metadata, dict) else {},
+            condition=listing.condition or (listing.condition_data or {}).get("condition"),
+        )
+        if image_class["kind"] in {"catalog", "manufacturer", "internal_reference"}:
             reference_file_checks.append(check)
-        if classify_listing_image(image)["seller_photographed"]:
+        if image_class["seller_photographed"]:
             actual_file_checks.append(check)
     return {
         "attached_count": len(listing_images),
@@ -479,6 +490,8 @@ class MarketplacePreflightService:
                 "category_suggestion": listing.category_suggestion,
                 "listing_price": getattr(listing, "listing_price", None),
                 "suggested_price": getattr(listing, "suggested_price", None),
+                "source_metadata": listing.source_metadata if isinstance(listing.source_metadata, dict) else {},
+                "condition": listing.condition,
             },
             source_type="amazon_vine" if is_verified_amazon_vine_source(listing=listing) else listing.source_type,
         )

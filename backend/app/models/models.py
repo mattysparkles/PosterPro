@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import Index, JSON, Boolean, Date, DateTime, Enum, Float, ForeignKey, Integer, SmallInteger, String, Text, UniqueConstraint
+from sqlalchemy import Index, JSON, Boolean, Date, DateTime, Enum, Float, ForeignKey, Integer, SmallInteger, String, Text, UniqueConstraint, text
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -1600,12 +1600,33 @@ class ProductMediaCache(Base, TimestampMixin):
 class VineImageRecoveryJob(Base, TimestampMixin):
     """Durable per-user/ASIN browser gallery request and review candidates."""
     __tablename__ = "vine_image_recovery_jobs"
-    __table_args__ = (UniqueConstraint("user_id", "asin", name="uq_vine_image_recovery_user_asin"),)
+    __table_args__ = (
+        Index(
+            "uq_vine_image_recovery_user_asin_listing",
+            "user_id", "asin", "listing_id", unique=True,
+            postgresql_where=text("asin IS NOT NULL AND listing_id IS NOT NULL"),
+            sqlite_where=text("asin IS NOT NULL AND listing_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_vine_image_recovery_user_asin_unlinked",
+            "user_id", "asin", unique=True,
+            postgresql_where=text("asin IS NOT NULL AND listing_id IS NULL"),
+            sqlite_where=text("asin IS NOT NULL AND listing_id IS NULL"),
+        ),
+        Index(
+            "uq_vine_image_recovery_user_listing_without_asin",
+            "user_id", "listing_id", unique=True,
+            postgresql_where=text("asin IS NULL AND listing_id IS NOT NULL"),
+            sqlite_where=text("asin IS NULL AND listing_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     listing_id: Mapped[int | None] = mapped_column(ForeignKey("listings.id"), index=True, nullable=True)
-    asin: Mapped[str] = mapped_column(String(16), index=True)
+    # ASIN is corroborating source metadata, not a prerequisite for the
+    # product-name-first public search. Title-only Vine rows remain eligible.
+    asin: Mapped[str | None] = mapped_column(String(16), index=True, nullable=True)
     title_hint: Mapped[str | None] = mapped_column(String(512), nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)

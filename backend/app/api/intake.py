@@ -32,7 +32,7 @@ from app.api.schemas import (
 from app.core.config import settings
 from app.core.auth import get_current_user
 from app.core.database import get_db
-from app.models.models import IntakePhoto, IntakePhotoBatch, IntakeSession, IntakeSlate, IntakeReconciliationEvent, Listing, Sale, User, InventoryPrintJob, InventoryBin, InventoryBinAssignment, InventoryBinRevision
+from app.models.models import IntakePhoto, IntakePhotoBatch, IntakeSession, IntakeSlate, IntakeReconciliationEvent, IntakeSourceState, Listing, Sale, User, InventoryPrintJob, InventoryBin, InventoryBinAssignment, InventoryBinRevision
 from secrets import token_urlsafe
 from html import escape
 from uuid import uuid4
@@ -545,7 +545,7 @@ def _serialize_batch(row: IntakePhotoBatch, *, slate: IntakeSlate | None, listin
     }
 
 
-def _google_photos_status(current_user: User) -> dict[str, Any]:
+def _google_photos_status(current_user: User, db: Session | None = None) -> dict[str, Any]:
     settings_payload = service.settings_for_user(current_user)
     google_state = get_google_photos_oauth_state(current_user)
     album_url = str(settings_payload.get("album_url") or settings_payload.get("folder_id") or "").strip()
@@ -554,14 +554,15 @@ def _google_photos_status(current_user: User) -> dict[str, Any]:
     album_id = str(settings_payload.get("google_album_id") or "").strip() or (service._album_identifier(album_url) if album_url and "photos.app.goo.gl" not in album_url else None)
     effective_album_url = str(settings_payload.get("google_album_url") or "").strip() or (f"https://photos.google.com/album/{album_id}" if album_id else album_url)
     last_error = google_state.get("last_error")
-    visible_count = None
-    if album_url:
-        try:
-            visible_count = service.google_photos.extract_album_visible_count(album_url)
-        except Exception as exc:
-            last_error = last_error or str(exc)
-            if connection_state == "connected" and not connected:
-                connection_state = "album_access_error"
+    source_state = None
+    if db is not None and album_url:
+        source_state = db.execute(select(IntakeSourceState).where(
+            IntakeSourceState.user_id == current_user.id,
+            IntakeSourceState.provider == "google_photos",
+            IntakeSourceState.source_key == service._album_identifier(album_url),
+        )).scalars().first()
+        if source_state and source_state.poll_error:
+            last_error = source_state.poll_error
     bridge_health = None
     bridge_configured = False
     try:
@@ -586,7 +587,7 @@ def _google_photos_status(current_user: User) -> dict[str, Any]:
         "album_url": effective_album_url or None,
         "configured_album_url": album_url or None,
         "album_id": album_id,
-        "visible_count": visible_count,
+        "visible_count": source_state.provider_visible_count if source_state else None,
         "has_refresh_token": bool(google_state.get("has_refresh_token")),
         "token_expires_at": google_state.get("token_expires_at"),
         "last_connected_at": google_state.get("last_connected_at"),
@@ -595,6 +596,19 @@ def _google_photos_status(current_user: User) -> dict[str, Any]:
         "bridge_health": bridge_health,
         "label": "PosterPro intake album",
         "last_synced_at": settings_payload.get("last_synced_at"),
+        "sync_state": ({
+            "status": "running" if source_state.poll_lease_expires_at and source_state.poll_lease_expires_at.replace(tzinfo=UTC) > datetime.now(UTC) else (source_state.enumeration_status or "idle"),
+            "last_started_at": source_state.last_poll_started_at.isoformat() if source_state.last_poll_started_at else None,
+            "last_completed_at": source_state.last_poll_completed_at.isoformat() if source_state.last_poll_completed_at else None,
+            "last_successful_at": source_state.last_successful_poll_at.isoformat() if source_state.last_successful_poll_at else None,
+            "newest_capture_at": source_state.newest_capture_at.isoformat() if source_state.newest_capture_at else None,
+            "visible_count": source_state.provider_visible_count,
+            "discovered_count": source_state.discovery_persisted_count,
+            "processing_backlog_count": source_state.processing_backlog_count,
+            "reconciliation_backlog_count": source_state.reconciliation_backlog_count,
+            "progress": source_state.enumeration_progress_json or {},
+            "last_error": source_state.poll_error,
+        } if source_state else {"status": "not_synced", "processing_backlog_count": 0, "reconciliation_backlog_count": 0}),
         "last_upload_status": (settings_payload.get("last_monitor_result") or {}).get("last_upload_status") if isinstance(settings_payload.get("last_monitor_result"), dict) else None,
     }
 
@@ -1310,9 +1324,10 @@ def write_intake_label_on_box(
 
 @router.get("/google-photos/status")
 def get_google_photos_status(
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return _google_photos_status(current_user)
+    return _google_photos_status(current_user, db)
 
 
 @router.post("/slates/{slate_id}/bridge-upload")
@@ -1488,7 +1503,7 @@ def run_intake_monitor(
             raise ValueError("Intake is not enabled for this account.")
         if not str(settings_payload.get("album_url") or settings_payload.get("folder_id") or "").strip():
             raise ValueError("No intake Google Photos album or Drive link is configured.")
-        task = drain_intake_provider_media_task.apply_async(args=[current_user.id], countdown=1)
+        task = drain_intake_provider_media_task.apply_async(args=[current_user.id, True], countdown=1)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
@@ -1497,7 +1512,7 @@ def run_intake_monitor(
             "queued": True,
             "task_name": "drain_intake_provider_media",
             "task_id": task.id,
-            "message": "Intake album sync queued for the worker.",
+            "message": "Latest-photo sync queued. PosterPro will check the newest album items and update progress here.",
         },
     }
 
@@ -1513,7 +1528,7 @@ def sync_intake_album_truth(
             raise ValueError("Intake is not enabled for this account.")
         if not str(settings_payload.get("album_url") or settings_payload.get("folder_id") or "").strip():
             raise ValueError("No intake Google Photos album or Drive link is configured.")
-        task = drain_intake_provider_media_task.apply_async(args=[current_user.id], countdown=1)
+        task = drain_intake_provider_media_task.apply_async(args=[current_user.id, True], countdown=1)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {

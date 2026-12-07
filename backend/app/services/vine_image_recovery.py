@@ -17,24 +17,74 @@ from app.models.models import VineImageRecoveryJob
 MAX_ATTEMPTS = 4
 
 
-def enqueue_recovery(db: Session, *, user_id: int, asin: str, title_hint: str | None = None, listing_id: int | None = None) -> VineImageRecoveryJob:
-    asin = str(asin or "").strip().upper()
-    if len(asin) != 10 or not asin.isalnum():
-        raise ValueError("valid ASIN required")
-    insert = pg_insert if db.bind and db.bind.dialect.name == "postgresql" else sqlite_insert
-    statement = insert(VineImageRecoveryJob).values(
-        user_id=user_id, asin=asin, title_hint=title_hint, listing_id=listing_id,
-        status="pending", attempts=0,
-        page_evidence_json={"reason": "fast_lookup_has_no_confirmed_usable_gallery", "rights": "unverified"},
-    ).on_conflict_do_nothing(index_elements=["user_id", "asin"])
-    db.execute(statement)
-    db.flush()
-    job = db.execute(select(VineImageRecoveryJob).where(VineImageRecoveryJob.user_id == user_id, VineImageRecoveryJob.asin == asin)).scalar_one()
-    if listing_id and not job.listing_id:
-        job.listing_id = listing_id
+def enqueue_recovery(db: Session, *, user_id: int, asin: str | None, title_hint: str | None = None, listing_id: int | None = None) -> VineImageRecoveryJob:
+    asin = str(asin or "").strip().upper() or None
+    if asin and (len(asin) != 10 or not asin.isalnum()):
+        raise ValueError("ASIN must be a valid 10-character identifier when supplied")
+    if not asin and (not listing_id or not str(title_hint or "").strip()):
+        raise ValueError("title and listing are required for ASIN-free image recovery")
+    from sqlalchemy import and_
+
+    if listing_id is not None:
+        identity_filter = and_(
+            VineImageRecoveryJob.user_id == user_id,
+            VineImageRecoveryJob.listing_id == listing_id,
+            VineImageRecoveryJob.asin == asin if asin else VineImageRecoveryJob.asin.is_(None),
+        )
+        job = db.execute(select(VineImageRecoveryJob).where(identity_filter).order_by(VineImageRecoveryJob.id.desc())).scalars().first()
+        # Adopt one legacy ASIN-only request when it has not yet been bound to
+        # another listing. New jobs are always idempotent per listing.
+        if job is None and asin:
+            job = db.execute(select(VineImageRecoveryJob).where(
+                VineImageRecoveryJob.user_id == user_id,
+                VineImageRecoveryJob.asin == asin,
+                VineImageRecoveryJob.listing_id.is_(None),
+            ).order_by(VineImageRecoveryJob.id.desc())).scalars().first()
+            if job is not None:
+                job.listing_id = listing_id
+    else:
+        identity_filter = and_(
+            VineImageRecoveryJob.user_id == user_id,
+            VineImageRecoveryJob.asin == asin if asin else VineImageRecoveryJob.asin.is_(None),
+            VineImageRecoveryJob.listing_id.is_(None),
+        )
+        job = db.execute(select(VineImageRecoveryJob).where(identity_filter).order_by(VineImageRecoveryJob.id.desc())).scalars().first()
+
+    if job is None:
+        insert = pg_insert if db.bind and db.bind.dialect.name == "postgresql" else sqlite_insert
+        values = dict(
+            user_id=user_id, asin=asin, title_hint=title_hint, listing_id=listing_id,
+            status="pending", attempts=0,
+            page_evidence_json={"reason": "fast_lookup_has_no_confirmed_usable_gallery", "rights": "unverified", "identity_mode": "product_name_first"},
+        )
+        if listing_id is not None:
+            if asin:
+                index_elements = ["user_id", "asin", "listing_id"]
+                index_where = and_(VineImageRecoveryJob.asin.is_not(None), VineImageRecoveryJob.listing_id.is_not(None))
+            else:
+                index_elements = ["user_id", "listing_id"]
+                index_where = VineImageRecoveryJob.asin.is_(None) & VineImageRecoveryJob.listing_id.is_not(None)
+        elif asin:
+            index_elements = ["user_id", "asin"]
+            index_where = VineImageRecoveryJob.asin.is_not(None) & VineImageRecoveryJob.listing_id.is_(None)
+        else:
+            index_elements = None
+            index_where = None
+        if index_elements:
+            db.execute(insert(VineImageRecoveryJob).values(**values).on_conflict_do_nothing(
+                index_elements=index_elements, index_where=index_where,
+            ))
+            db.flush()
+            job = db.execute(select(VineImageRecoveryJob).where(identity_filter).order_by(VineImageRecoveryJob.id.desc())).scalars().first()
+        else:
+            job = VineImageRecoveryJob(**values)
+            db.add(job)
+            db.flush()
+    if job is None:
+        raise RuntimeError("Unable to create or retrieve the Vine image recovery job")
     if title_hint and not job.title_hint:
         job.title_hint = title_hint
-    if job.status in {"failed", "unavailable"} and job.attempts < MAX_ATTEMPTS:
+    if job.status in {"failed", "unavailable", "manual_review_required"} and job.attempts < MAX_ATTEMPTS:
         job.status = "pending"
         job.next_attempt_at = datetime.utcnow() + timedelta(minutes=10)
     return job
@@ -62,13 +112,11 @@ def candidate_media_identity(job: VineImageRecoveryJob, candidate: dict, image) 
     stored_evidence = metadata.get("identity_evidence") if isinstance(metadata.get("identity_evidence"), dict) else {}
     evidence = candidate_evidence or stored_evidence
     gallery_evidence = evidence.get("gallery_source_evidence") if isinstance(evidence.get("gallery_source_evidence"), dict) else {}
-    requested_asin = str(
-        evidence.get("requested_asin")
-        or evidence.get("listing_asin")
-        or evidence.get("asin")
-        or metadata.get("asin")
-        or ""
-    ).strip().upper() or None
+    if "requested_asin" in evidence:
+        raw_requested_asin = evidence.get("requested_asin")
+    else:
+        raw_requested_asin = evidence.get("listing_asin") or evidence.get("asin") or metadata.get("asin")
+    requested_asin = str(raw_requested_asin or "").strip().upper() or None
     page_asin = str(
         evidence.get("page_asin")
         or gallery_evidence.get("page_asin")
@@ -77,7 +125,7 @@ def candidate_media_identity(job: VineImageRecoveryJob, candidate: dict, image) 
         or metadata.get("source_page_asin")
         or ""
     ).strip().upper() or None
-    expected_asin = str(job.asin or "").strip().upper()
+    expected_asin = str(job.asin or "").strip().upper() or None
     stored_asin = str(metadata.get("asin") or "").strip().upper()
     identity_state = str(
         candidate.get("identity_state")
@@ -97,8 +145,12 @@ def candidate_media_identity(job: VineImageRecoveryJob, candidate: dict, image) 
     candidate_hash = str(candidate.get("sha256") or quality_evidence.get("sha256") or "").lower()
     media_hash = str(metadata.get("sha256") or "").lower()
     content_hash_matches = not candidate_hash or not media_hash or candidate_hash == media_hash
-    requested_matches = requested_asin == expected_asin
-    page_mismatch = bool(page_asin and page_asin != expected_asin)
+    title_verified = "title" in identity_state.lower() and (
+        evidence.get("identity_check", {}).get("matched") is True
+        if isinstance(evidence.get("identity_check"), dict) else False
+    )
+    requested_matches = requested_asin == expected_asin if expected_asin else bool(title_verified and page_asin)
+    page_mismatch = bool(expected_asin and page_asin and page_asin != expected_asin)
     # A title-only identity path is allowed into the operator's pending-reference
     # review, but is never represented as ASIN verified. A contradictory page
     # ASIN without that explicit title-review state is not attachable.

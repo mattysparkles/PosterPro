@@ -575,30 +575,28 @@ def repair_recent_vine_images_task(self, user_id: int | None = None, chunk_size:
             target_users = [int(user_id)]
         else:
             rows = db.execute(
-                select(VineImportItem.user_id).join(
-                    Listing,
-                    (VineImportItem.listing_id == Listing.id) | (VineImportItem.inventory_item_id == Listing.id),
-                ).where(
+                select(Listing.user_id).where(
                     Listing.source_type == "amazon_vine",
-                    VineImportItem.order_date.is_not(None),
-                    VineImportItem.order_date >= VINE_IMAGE_BACKFILL_CUTOFF,
+                    Listing.sold_at.is_(None),
+                    Listing.quantity > 0,
+                    Listing.status != ListingStatus.archived,
                 ).distinct()
             ).all()
             target_users = [int(row[0]) for row in rows if row and row[0] is not None]
 
         totals = {"target_users": target_users, "chunk_size": max(1, int(chunk_size or 25)),
-                  "cutoff": VINE_IMAGE_BACKFILL_CUTOFF.isoformat(), "eligible": 0,
+                  "cutoff": None, "eligible": 0,
                   "jobs_created": 0, "already_queued": 0, "has_usable_media": 0,
-                  "missing_asin": 0, "archived": 0}
+                  "missing_asin": 0, "title_only_jobs_created": 0, "archived": 0}
         for target_user_id in target_users:
             result = service.enqueue_missing_vine_image_recovery_jobs(
                 db,
                 user_id=target_user_id,
-                since_order_date=VINE_IMAGE_BACKFILL_CUTOFF,
+                since_order_date=None,
                 include_archived=False,
                 limit=max(1, int(chunk_size or 25)) * 10,
             )
-            for key in ("eligible", "created", "already_queued", "has_usable_media", "missing_asin", "archived"):
+            for key in ("eligible", "created", "already_queued", "has_usable_media", "missing_asin", "title_only_jobs_created", "archived"):
                 totals["jobs_created" if key == "created" else key] += int(result.get(key) or 0)
         db.commit()
         totals["pending_jobs"] = int(db.execute(select(func.count(VineImageRecoveryJob.id)).where(
@@ -692,7 +690,8 @@ def submit_vine_image_recovery_request(job_id: int) -> dict[str, Any]:
                     # accepted the job even when its response was lost.
                     "acquisition_request_key": f"vine-image-recovery:{job.id}",
                     "asin": job.asin,
-                    "asins": [job.asin],
+                    "asins": [job.asin] if job.asin else [],
+                    "product_name": job.title_hint,
                     "payload": {"asin": job.asin, "product_name": job.title_hint},
                 },
             )
@@ -741,7 +740,11 @@ def poll_vine_image_recovery_job(job_id: int) -> dict[str, Any]:
             db.commit()
             result = bridge.get("result") if isinstance(bridge.get("result"), dict) else {}
             records = result.get("imported_listings") if isinstance(result.get("imported_listings"), list) else []
-            record = next((row for row in records if isinstance(row, dict) and str(row.get("asin") or "").upper() == job.asin), {})
+            record = next((row for row in records if isinstance(row, dict) and job.asin and str(row.get("requested_asin") or row.get("asin") or "").upper() == job.asin), {})
+            if not record and not job.asin:
+                record = next((row for row in records if isinstance(row, dict) and product_title_identity(
+                    job.title_hint, " ".join(str(value or "") for value in (row.get("title"), row.get("selected_variant")))
+                ).get("matched") is True), {})
             page_asin = str(record.get("page_asin") or "").upper()
             title_identity_status = str(record.get("identity_status") or "")
             observed_product_identity = " ".join(str(value or "") for value in (
@@ -758,7 +761,7 @@ def poll_vine_image_recovery_job(job_id: int) -> dict[str, Any]:
                 }
                 and identity_check.get("matched") is True
             )
-            asin_match = bool(page_asin) and page_asin == job.asin and not variant_conflict
+            asin_match = bool(job.asin and page_asin and page_asin == job.asin and not variant_conflict)
             if not asin_match and not title_match:
                 raise RuntimeError(str(record.get("acquisition_error") or "product page had neither matching ASIN nor complete product-title identity evidence"))
             evidence = {
@@ -1775,18 +1778,18 @@ def research_google_intake_pricing_task(self, limit: int = 5, dry_run: bool = Fa
 
 
 @celery_app.task(name="drain_intake_provider_media", bind=True, max_retries=None)
-def drain_intake_provider_media_task(self, user_id: int) -> dict[str, Any]:
+def drain_intake_provider_media_task(self, user_id: int, newest_only: bool = False) -> dict[str, Any]:
     """Drain discovery records in chunks; a chunk limit is never an intake stop."""
     db = SessionLocal()
     try:
         user = db.get(User, user_id)
         if user is None:
             return {"processed": 0, "reason": "user_missing"}
-        result = IntakeSlateService().monitor_google_album(db, user=user)
+        result = IntakeSlateService().monitor_google_album(db, user=user, newest_only=bool(newest_only))
         if int(result.get("processing_backlog_count") or 0) > 0:
             # One successor task maintains bounded throughput without asking an
             # operator to press import again.
-            self.apply_async(args=[user_id], countdown=2)
+            self.apply_async(args=[user_id, bool(newest_only)], countdown=2)
         return result
     except Exception as exc:
         logger.exception("intake provider media drain failed", extra={"user_id": user_id})

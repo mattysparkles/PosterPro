@@ -2516,6 +2516,13 @@ class AmazonMarketplaceBrowserRunner(MarketplaceBrowserRunner):
 
         raw_payload = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
         recovery_operation = str(payload.get("operation") or "").strip().lower() == "vine_image_gallery_recovery"
+        title_hint = str(
+            raw_payload.get("product_name")
+            or raw_payload.get("title")
+            or payload.get("product_name")
+            or payload.get("title")
+            or ""
+        ).strip()
         requested_asins = payload.get("asins") or raw_payload.get("asins") or []
         single_asin = payload.get("asin") or raw_payload.get("asin")
         if single_asin:
@@ -2525,6 +2532,10 @@ class AmazonMarketplaceBrowserRunner(MarketplaceBrowserRunner):
             asin = str(value or "").strip().upper()
             if re.fullmatch(r"[A-Z0-9]{10}", asin) and asin not in normalized_asins:
                 normalized_asins.append(asin)
+        if not normalized_asins and recovery_operation and title_hint:
+            # A missing ASIN must not stop product-name-first discovery. The
+            # opened product page will supply its observed ASIN as evidence.
+            normalized_asins = [None]
         if not normalized_asins:
             raise BrowserRunnerError("Amazon import requires at least one valid ASIN")
         if recovery_operation and len(normalized_asins) != 1:
@@ -2540,13 +2551,6 @@ class AmazonMarketplaceBrowserRunner(MarketplaceBrowserRunner):
                     page.screenshot(path=str(overview_path), full_page=True)
                     page.close()
                 imported_listings: list[dict[str, Any]] = []
-                title_hint = str(
-                    raw_payload.get("product_name")
-                    or raw_payload.get("title")
-                    or payload.get("product_name")
-                    or payload.get("title")
-                    or ""
-                ).strip()
                 for asin in normalized_asins:
                     capture: dict[str, Any] = {}
                     acquisition_error = None
@@ -2566,7 +2570,11 @@ class AmazonMarketplaceBrowserRunner(MarketplaceBrowserRunner):
                                 if not capture.get("image_urls"):
                                     raise BrowserRunnerError("title-matched public product page returned no product-gallery images")
                                 capture["requested_asin"] = asin
-                                capture["asin_cross_check"] = "matched" if str(capture.get("page_asin") or "").upper() == asin else "not_matched_title_identity_used"
+                                capture["asin_cross_check"] = (
+                                    "matched" if asin and str(capture.get("page_asin") or "").upper() == asin
+                                    else "not_available_title_identity_used" if not asin
+                                    else "not_matched_title_identity_used"
+                                )
                                 acquisition_error = None
                             except Exception as search_error:
                                 acquisition_error = str(search_error)[:500]
@@ -2581,14 +2589,14 @@ class AmazonMarketplaceBrowserRunner(MarketplaceBrowserRunner):
                         image_urls = capture["image_urls"]
                         title = capture.get("title")
                     else:
-                        product_url = f"https://www.amazon.com/dp/{asin}"
+                        product_url = f"https://www.amazon.com/dp/{asin}" if asin else ""
                         image_urls = []
                         title = None
                     imported_listings.append(
                         {
-                            "source_listing_reference": asin,
+                            "source_listing_reference": asin or capture.get("page_asin") or title_hint,
                             "source_url": product_url,
-                            "asin": asin,
+                            "asin": asin or capture.get("page_asin"),
                             "requested_asin": capture.get("requested_asin", asin),
                             "image_urls": image_urls,
                             "title": title,

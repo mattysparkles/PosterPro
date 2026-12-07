@@ -357,6 +357,8 @@ def _compute_listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] |
     )).lower()
     if processing_state in {"publisher_path_unsupported", "publisher_unsupported"} or "publisher_path_unsupported" in blocking_text:
         return "publisher_unsupported"
+    if processing_state in {"retry", "needs_attention"} and str(getattr(listing, "processing_error_stage", "") or "").lower() == "preflight":
+        return "processing"
     if processing_state in {"remote_state_unknown", "reconciliation_required"} or any(token in blocking_text for token in ("remote_state_unknown", "reconciliation_required", "reconcile remote")):
         return "reconciliation"
     preflight_text = " ".join(
@@ -1895,24 +1897,28 @@ def run_google_photos_watch(
     current_user: User = Depends(get_current_user),
 ):
     try:
-        result = intake_slate_service.monitor_google_album(db, user=current_user)
-        updated = intake_slate_service.settings_for_user(current_user)
+        settings_payload = intake_slate_service.settings_for_user(current_user)
+        if not settings_payload.get("enabled"):
+            raise ValueError("Intake is not enabled for this account.")
+        if not str(settings_payload.get("album_url") or settings_payload.get("folder_id") or "").strip():
+            raise ValueError("No intake Google Photos album or Drive link is configured.")
+        from app.workers.tasks import drain_intake_provider_media_task
+
+        task = drain_intake_provider_media_task.apply_async(args=[current_user.id, True], countdown=1)
         return {
             "watch": {
-                "enabled": bool(updated.get("enabled")),
-                "auto_enrich": bool(updated.get("auto_draft_listing", True)),
-                "album_url": str(updated.get("album_url") or "").strip(),
-                "last_synced_at": updated.get("last_synced_at"),
-                "last_imported_count": int(updated.get("last_imported_count") or 0),
-                "last_error": str(updated.get("last_error") or "").strip() or None,
+                "enabled": bool(settings_payload.get("enabled")),
+                "auto_enrich": bool(settings_payload.get("auto_draft_listing", True)),
+                "album_url": str(settings_payload.get("album_url") or "").strip(),
+                "last_synced_at": settings_payload.get("last_synced_at"),
+                "last_imported_count": int(settings_payload.get("last_imported_count") or 0),
+                "last_error": str(settings_payload.get("last_error") or "").strip() or None,
             },
             "result": {
-                "scanned": int(result.get("scanned") or 0),
-                "new_items": int(result.get("imported") or 0),
-                "slates_detected": int(result.get("slates_detected") or 0),
-                "assigned_photos": int(result.get("assigned_photos") or 0),
-                "drafts_created": int(result.get("drafts_created") or 0),
-                "duplicates": int(result.get("duplicates") or 0),
+                "queued": True,
+                "task_id": task.id,
+                "scan_mode": "incremental_newest_first",
+                "message": "Latest-photo sync queued. Progress is available from the Google Photos status panel.",
             },
         }
     except Exception as exc:

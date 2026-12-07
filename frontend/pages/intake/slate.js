@@ -607,6 +607,7 @@ export default function IntakeSlatePage() {
   const [voiceTranscribing, setVoiceTranscribing] = useState(false);
   const [voiceFinalizing, setVoiceFinalizing] = useState(false);
   const [syncQueued, setSyncQueued] = useState(false);
+  const [syncMonitorActive, setSyncMonitorActive] = useState(false);
   const [lastVoiceSnapshot, setLastVoiceSnapshot] = useState(null);
   const [selectedSessionId, setSelectedSessionId] = useState('');
   const [voiceGuideOpen, setVoiceGuideOpen] = useState(false);
@@ -623,6 +624,7 @@ export default function IntakeSlatePage() {
   const voiceAnalysisRef = useRef(null);
   const autoSavedSlateRef = useRef(null);
   const lastAnalyzedTranscriptRef = useRef('');
+  const syncRequestedAtRef = useRef(null);
 
   useEffect(() => {
     if (!user?.id) return;
@@ -685,6 +687,32 @@ export default function IntakeSlatePage() {
       }
     })();
   }, [user?.id]);
+
+  useEffect(() => {
+    if (!syncMonitorActive || typeof window === 'undefined') return undefined;
+    let stopped = false;
+    const refresh = async () => {
+      try {
+        const payload = await fetchGooglePhotosStatus();
+        if (stopped) return;
+        setGoogleStatus(payload || null);
+        const state = payload?.sync_state || {};
+        const started = Date.parse(state.last_started_at || '');
+        const completed = Date.parse(state.last_completed_at || '');
+        const requested = syncRequestedAtRef.current || 0;
+        const finishedRequestedSync = Number.isFinite(started) && started >= requested
+          && Number.isFinite(completed) && completed >= started && state.status !== 'running';
+        const timedOut = Date.now() - requested > 10 * 60 * 1000;
+        if (finishedRequestedSync || timedOut) setSyncMonitorActive(false);
+      } catch {
+        // Keep polling within the bounded monitor window; the persisted worker
+        // state is more useful than a transient status request failure.
+      }
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 5000);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [syncMonitorActive]);
 
   useEffect(() => {
     const rawId = router.query.slate_id;
@@ -814,8 +842,10 @@ export default function IntakeSlatePage() {
 
   const syncNow = async () => {
     setSyncQueued(true);
+    syncRequestedAtRef.current = Date.now();
     try {
       const payload = await runIntakeMonitor();
+      setSyncMonitorActive(true);
       toast.success(payload?.result?.message || 'Intake sync queued.');
       await syncGoogleStatus();
     } catch (error) {
@@ -1526,6 +1556,8 @@ export default function IntakeSlatePage() {
                 <p className="text-sm text-[var(--pp-muted)]">Album ID: {googleStatus?.album_id || '—'}</p>
                 <p className="text-sm text-[var(--pp-muted)]">Auth: {googleStatus?.connection_state || 'unknown'}</p>
                 <p className="text-sm text-[var(--pp-muted)]">Last sync: {googleStatus?.last_synced_at || '—'}</p>
+                <p className="text-sm text-[var(--pp-muted)]">Sync status: {syncQueued || syncMonitorActive ? 'Checking newest photos…' : googleStatus?.sync_state?.status || 'Not synced yet'}</p>
+                {googleStatus?.sync_state ? <p className="text-xs text-[var(--pp-muted)]">Newest scan: {googleStatus.sync_state.progress?.scan_mode || '—'} · {googleStatus.sync_state.progress?.returned_entries ?? 0} items checked · {googleStatus.sync_state.processing_backlog_count ?? 0} still processing</p> : null}
                 <p className="text-sm text-[var(--pp-muted)]">Last upload: {googleStatus?.last_upload_status || '—'}</p>
                 <div className="flex flex-wrap gap-2">
                   <Button onClick={startGoogleLogin} variant="secondary"><CloudUpload size={16} /> {googleConnected ? 'Reconnect Google Photos' : 'Connect Google Photos'}</Button>

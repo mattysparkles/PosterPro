@@ -16,6 +16,7 @@ MIGRATION_ALLOWLIST = (
     "20261109_shelf_census.sql",
     "20261110_amazon_media_retry_state.sql",
     "20261123_vine_image_recovery_jobs.sql",
+    "20261207_vine_title_only_recovery.sql",
 )
 LEDGER = "posterpro_schema_migrations"
 BASELINE_VERSION = "baseline-existing-schema"
@@ -100,7 +101,11 @@ def apply_managed_migrations(database_url: str | URL, *, migration_dir: Path | N
                         connection.exec_driver_sql(sql)
                         connection.execute(text(f"INSERT INTO {LEDGER}(version, checksum, description) VALUES (:version, :checksum, :description)"), {
                             "version": filename, "checksum": checksum,
-                            "description": "Durable Vine exact-ASIN image recovery and operator review queue",
+                            "description": (
+                                "Title-first Vine image recovery without mandatory ASIN and per-listing job identity"
+                                if filename == "20261207_vine_title_only_recovery.sql"
+                                else "Durable Vine exact-ASIN image recovery and operator review queue"
+                            ),
                         })
                         applied.append({"version": filename, "checksum": checksum})
             finally:

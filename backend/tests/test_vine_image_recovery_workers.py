@@ -289,20 +289,27 @@ def test_recent_vine_reconciliation_enqueues_all_unlinked_rows_idempotently(db_s
                 user_id=user.id, listing_id=listing.id, asin=asin,
                 title_hint=listing.title, status="manual_review_required", attempts=1,
             ))
+    # Historical or partially linked imports must also be reconciled; the
+    # listing title remains sufficient to start public product-name search.
+    db_session.add_all([
+        Listing(user_id=user.id, source_type="amazon_vine", title="Unlinked historical Vine item", image_urls=[], listing_images=[]),
+        Listing(user_id=user.id, source_type="amazon_vine", title="Title-only Vine product 3-pack", image_urls=[], listing_images=[]),
+    ])
     db_session.commit()
 
     monkeypatch.setattr(db_session, "close", lambda: None)
     monkeypatch.setattr(tasks, "SessionLocal", lambda: db_session)
     first = tasks.repair_recent_vine_images_task.run(user.id, chunk_size=25)
-    assert first["eligible"] == 66
-    assert first["jobs_created"] == 56
+    assert first["eligible"] == 68
+    assert first["jobs_created"] == 58
     assert first["already_queued"] == 10
-    assert db_session.query(VineImageRecoveryJob).filter_by(user_id=user.id).count() == 66
+    assert first["title_only_jobs_created"] == 2
+    assert db_session.query(VineImageRecoveryJob).filter_by(user_id=user.id).count() == 68
 
     second = tasks.repair_recent_vine_images_task.run(user.id, chunk_size=25)
     assert second["jobs_created"] == 0
-    assert second["already_queued"] == 66
-    assert db_session.query(VineImageRecoveryJob).filter_by(user_id=user.id).count() == 66
+    assert second["already_queued"] == 68
+    assert db_session.query(VineImageRecoveryJob).filter_by(user_id=user.id).count() == 68
 
 
 @pytest.fixture

@@ -196,11 +196,25 @@ with sync_playwright() as playwright:
         # browser is a short-lived subprocess and is killed as a process group
         # at the bounded scan deadline.
         page.route("**/*", lambda route: route.abort() if route.request.resource_type in {"media", "font"} else route.continue_())
-        page.goto(album_url, wait_until="domcontentloaded", timeout=60000)
+        response = page.goto(album_url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2500)
         viewport = page.locator("c-wiz.B6Rt6d.zcLWac.eejsDc").first
         if viewport.count() == 0:
-            print("[]")
+            status = response.status if response else None
+            page_url = page.url.lower()
+            title = (page.title() or '').lower()
+            body = (page.locator('body').inner_text(timeout=5000) or '').lower()[:2000]
+            if status and status >= 400:
+                reason = 'source_http_status:' + str(status)
+            elif any(token in page_url + ' ' + title + ' ' + body for token in ('captcha', 'unusual traffic', 'verify it’s you', 'verify it's you')):
+                reason = 'provider_access_challenge'
+            elif any(token in page_url + ' ' + title for token in ('signin', 'accounts.google.com')):
+                reason = 'provider_authentication_required'
+            else:
+                reason = 'album_viewport_not_found_or_provider_layout_changed'
+            print(json.dumps({'tiles': [], 'complete': False, 'interrupted': True,
+                              'interruption_reason': reason, 'rounds': 0,
+                              'visible_provider_count': 0}))
             raise SystemExit(0)
         client_height = int(viewport.evaluate("(el) => el.clientHeight") or 0)
         # The album's virtualized scroller can grow substantially while it is

@@ -1283,7 +1283,7 @@ class IntakeSlateService:
                 continue
         return f"{prefix_value}-{max_seq + 1:04d}"
 
-    def monitor_google_album(self, db: Session, *, user: User) -> dict[str, Any]:
+    def monitor_google_album(self, db: Session, *, user: User, newest_only: bool = False) -> dict[str, Any]:
         settings_payload = self.settings_for_user(user)
         source_url = str(settings_payload.get("album_url") or settings_payload.get("folder_id") or "").strip()
         if not source_url:
@@ -1310,7 +1310,13 @@ class IntakeSlateService:
             full_scan_due = now_utc - last_full_scan >= timedelta(hours=6)
         else:
             full_scan_due = last_poll is None or now_utc - last_poll >= timedelta(minutes=30)
-        scroll_round_limit = None if full_scan_due else 30
+        # An operator's explicit "sync latest photos" action is a bounded
+        # newest-first poll. It must not unexpectedly rescan the full album
+        # just because the last complete scan is old. Scheduled maintenance
+        # polls retain the normal periodic full reconciliation behavior.
+        if newest_only:
+            full_scan_due = False
+        scroll_round_limit = 30 if newest_only or not full_scan_due else None
         lease_owner = f"backend-intake-monitor:{os.getpid()}"
         if not self._claim_source_poll_lease(
             db,
@@ -1573,6 +1579,8 @@ class IntakeSlateService:
         captured_times = [value for value in captured_times if value is not None]
         source_state = db.get(IntakeSourceState, source_state.id) or source_state
         source_state.last_poll_completed_at = datetime.now(UTC)
+        if not enumeration.interrupted:
+            source_state.last_successful_poll_at = datetime.now(UTC)
         processing_backlog = self._provider_processing_backlog(db, user_id=user.id, source_state_id=source_state.id)
         budget_exhausted = processing_backlog > 0 and len(processing_records) >= run_budget
         source_state.enumerated_count = len(entries)
@@ -1615,7 +1623,9 @@ class IntakeSlateService:
             source_state.enumeration_status = "incremental_poll"
         source_state.enumeration_progress_json = {
             "scroll_rounds": enumeration.scroll_rounds,
-            "scan_mode": "full" if full_scan_due else "incremental_newest_first",
+            "scan_mode": "incremental_newest_first" if newest_only or not full_scan_due else "full",
+            "operator_requested_newest_sync": bool(newest_only),
+            "interruption_reason": enumeration.interruption_reason,
             "provider_visible_count": source_state.provider_visible_count,
             "scan_observed_provider_count": enumeration.provider_item_count,
             "returned_entries": len(entries),

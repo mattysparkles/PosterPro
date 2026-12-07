@@ -67,13 +67,37 @@ def is_verified_amazon_vine_source(listing: Any = None, *, source_type: str | No
     )
 
 
-def classify_listing_image(image: dict | None) -> dict:
+def classify_listing_image(
+    image: dict | None,
+    *,
+    source_type: str | None = None,
+    source_metadata: dict | None = None,
+    condition: str | None = None,
+) -> dict:
     """Return conservative image provenance and destination-use evidence."""
     image = image if isinstance(image, dict) else {}
     metadata = image.get("metadata") if isinstance(image.get("metadata"), dict) else {}
     source = str(image.get("source_platform") or metadata.get("source_platform") or "").strip().lower()
     provenance = str(metadata.get("provenance") or metadata.get("image_provenance") or "").strip().lower()
-    exact_product = metadata.get("trusted_catalog_match") is True or metadata.get("exact_product_match_verified") is True
+    identity_evidence = metadata.get("identity_evidence") if isinstance(metadata.get("identity_evidence"), dict) else {}
+    expected_source = source_metadata if isinstance(source_metadata, dict) else {}
+    expected_asin = str(expected_source.get("asin") or "").strip().upper()
+    observed_asin = str(
+        identity_evidence.get("page_asin")
+        or identity_evidence.get("source_page_asin")
+        or identity_evidence.get("source_asin")
+        or metadata.get("source_page_asin")
+        or ""
+    ).strip().upper()
+    identity_state = str(metadata.get("identity_state") or identity_evidence.get("identity_state") or "").strip().lower()
+    if not observed_asin and identity_state.startswith("asin_verified"):
+        observed_asin = str(metadata.get("asin") or "").strip().upper()
+    asin_verified = bool(expected_asin and observed_asin == expected_asin)
+    exact_product = bool(
+        metadata.get("trusted_catalog_match") is True
+        or metadata.get("exact_product_match_verified") is True
+        or asin_verified
+    )
     if provenance in {"manufacturer_catalog", "manufacturer_image"} or source == "manufacturer":
         kind = "manufacturer"
     elif provenance in {"product_catalog", "catalog_image"} or source in {"amazon", "product_catalog"} or metadata.get("trusted_catalog_match") is True:
@@ -99,12 +123,53 @@ def classify_listing_image(image: dict | None) -> dict:
         or rights in {"authorized", "licensed", "redistribution_authorized", "verified"}
     )
     approved = image.get("operator_state") == "approved" and image.get("operator_approved") is not False
+    # Vine catalog/reference media is an accepted eBay image path for sealed
+    # New inventory in this operator's workflow. Keep provenance and rights
+    # fields untouched: this is destination eligibility, not a claim that the
+    # image was seller-taken or that a third-party license was recorded.
+    # The listing-level approval remains the authorization to submit the item.
+    listing_metadata = expected_source
+    is_vine = is_verified_amazon_vine_source(
+        source_type=source_type,
+        source_metadata=listing_metadata,
+    )
+    condition_value = str(condition or "").strip().lower().replace("_", " ")
+    new_condition = condition_value in {"new", "new in box", "new with tags", "new without tags"}
+    candidate_path = str(image.get("source_url") or image.get("url") or image.get("storage_path") or image.get("local_path") or "").lower()
+    digest = str(metadata.get("sha256") or metadata.get("content_sha256") or "").lower()
+    from app.services.image_quality import is_known_prime_placeholder
+    confirmed_placeholder = is_known_prime_placeholder(candidate_path, digest)
+    quality_verdict = str(metadata.get("quality_verdict") or metadata.get("image_quality_verdict") or "").strip().lower()
+    invalid_quality = quality_verdict in {
+        "confirmed_placeholder", "suspected_placeholder", "wrong_product",
+        "decode_failed", "unreachable", "rejected",
+    }
+    exact_vine_catalog = bool(
+        is_vine
+        and new_condition
+        and kind in {"catalog", "manufacturer"}
+        and exact_product
+        and not confirmed_placeholder
+        and not invalid_quality
+        and image.get("operator_state") != "rejected"
+    )
+    ebay_eligible = (
+        image.get("operator_state") != "rejected"
+        and not confirmed_placeholder
+        and not invalid_quality
+        and (
+            (approved and kind == "seller_photographed")
+            or (approved and kind in {"catalog", "manufacturer"} and authorized)
+            or exact_vine_catalog
+        )
+    )
     return {
         "kind": kind,
         "approved": approved,
         "authorized": authorized,
         "seller_photographed": kind == "seller_photographed" and approved,
-        "ebay_eligible": approved and (kind == "seller_photographed" or (kind in {"catalog", "manufacturer"} and authorized)),
+        "ebay_eligible": ebay_eligible,
+        "ebay_eligibility_reason": "verified_new_vine_catalog_image" if exact_vine_catalog else None,
         "facebook_draft_eligible": bool(image.get("storage_path") or image.get("url") or image.get("local_path")) and (kind == "seller_photographed" or (kind in {"catalog", "manufacturer"} and exact_product)),
     }
 
@@ -383,7 +448,15 @@ def summarize_listing_readiness(
     condition_data = condition_data if isinstance(condition_data, dict) else {}
     shipping_profile = shipping_profile if isinstance(shipping_profile, dict) else {}
     approved_images = [item for item in images if item.get("operator_state") != "rejected" and item.get("operator_state") == "approved"]
-    image_classifications = [(item, classify_listing_image(item)) for item in images]
+    image_classifications = [
+        (item, classify_listing_image(
+            item,
+            source_type=source_type_value,
+            source_metadata=listing.get("source_metadata"),
+            condition=(condition_data.get("condition") or listing.get("condition")),
+        ))
+        for item in images
+    ]
     actual_item_images = [item for item, classification in image_classifications if classification["seller_photographed"]]
     ebay_eligible_images = [item for item, classification in image_classifications if classification["ebay_eligible"]]
     facebook_draft_images = [item for item, classification in image_classifications if classification["facebook_draft_eligible"]]

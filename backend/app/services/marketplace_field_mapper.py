@@ -270,7 +270,7 @@ def _canonical_marketplace_images(listing: Listing, marketplace: str | None = No
     redistribution authorization.
     """
     from app.services.ebay_service import _to_public_image_url
-    from app.services.listing_review import classify_listing_image
+    from app.services.listing_review import classify_listing_image, is_verified_amazon_vine_source
 
     result: list[str] = []
     rows = list(getattr(listing, "listing_images", None) or [])
@@ -289,7 +289,12 @@ def _canonical_marketplace_images(listing: Listing, marketplace: str | None = No
             or str(row.get("operator_state") or "").lower() == "rejected"
         ):
             continue
-        image_class = classify_listing_image(row)
+        image_class = classify_listing_image(
+            row,
+            source_type="amazon_vine" if is_verified_amazon_vine_source(listing=listing) else getattr(listing, "source_type", None),
+            source_metadata=(getattr(listing, "source_metadata", None) or {}),
+            condition=(getattr(listing, "condition", None) or ((getattr(listing, "condition_data", None) or {}).get("condition"))),
+        )
         if marketplace == "ebay":
             eligible = image_class["ebay_eligible"]
         else:

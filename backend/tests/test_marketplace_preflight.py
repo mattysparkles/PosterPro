@@ -527,7 +527,7 @@ def test_used_item_actual_photo_is_separate_from_catalog_rights():
     assert classify_listing_image(photo)["ebay_eligible"] is True
 
 
-def test_unlicensed_exact_catalog_image_is_draft_only_for_facebook_and_mercari(db_session):
+def test_exact_new_vine_catalog_image_is_ebay_eligible_without_forging_rights_or_seller_provenance(db_session, monkeypatch):
     _, listing = _seed_user_and_listing(db_session, title="Unlicensed Vine Catalog Item", condition="New")
     listing.source_type = "amazon_vine"
     listing.condition = "New"
@@ -540,7 +540,27 @@ def test_unlicensed_exact_catalog_image_is_draft_only_for_facebook_and_mercari(d
         "required_attributes": [],
     }}}
 
-    assert _build_ebay_image_urls(listing) == []
+    # The listing-level approval authorizes the selected eBay submission. The
+    # media remains catalog/reference imagery with its rights state unchanged.
+    monkeypatch.setattr("app.services.ebay_service._image_meets_ebay_policy", lambda _path: True)
+    assert _build_ebay_image_urls(listing) == [listing.listing_images[0]["storage_path"]]
+    classification = classify_listing_image(
+        listing.listing_images[0], source_type="amazon_vine", condition="New",
+    )
+    assert classification["ebay_eligible"] is True
+    assert classification["seller_photographed"] is False
+    assert classification["authorized"] is False
+    assert listing.listing_images[0]["metadata"].get("redistribution_authorized") is None
+    vine_readiness = summarize_listing_readiness(
+        listing_images=listing.listing_images,
+        condition_data={"condition": "New", "operator_review_required": False},
+        shipping_profile={},
+        listing={"category_suggestion": "Home > Storage", "listing_price": 25,
+                 "source_metadata": {"asin": "B012345678"}, "condition": "New"},
+        source_type="amazon_vine",
+    )
+    assert vine_readiness["marketplace_readiness"]["ebay"]["submission_photos_ready"] is True
+    assert vine_readiness["ebay_eligible_image_count"] == 1
     facebook = build_marketplace_payload(listing, "facebook")
     mercari = build_marketplace_payload(listing, "mercari")
     assert facebook["image_urls"] == [listing.listing_images[0]["storage_path"]]
@@ -552,6 +572,18 @@ def test_unlicensed_exact_catalog_image_is_draft_only_for_facebook_and_mercari(d
     assert mercari_preflight["final_submission_blocked"] is True
     assert "MERCARI_SELLER_PHOTO_REQUIRED" in {issue["code"] for issue in mercari_preflight["submission_blockers"]}
     assert "MERCARI_SELLER_PHOTO_REQUIRED" not in {issue["code"] for issue in mercari_preflight["preparation_blockers"]}
+
+
+def test_vine_ebay_catalog_eligibility_does_not_accept_placeholder_wrong_identity_or_used_items():
+    valid = _vine_catalog_image(authorized=False, state="suggested")
+    assert classify_listing_image(valid, source_type="amazon_vine", condition="New")["ebay_eligible"] is True
+
+    prime = {**valid, "storage_path": "https://m.media-amazon.com/images/marketing/prime/2022primebrand/logos/prime_logo_rgb_prime_blue_master.png"}
+    assert classify_listing_image(prime, source_type="amazon_vine", condition="New")["ebay_eligible"] is False
+
+    uncertain = {**valid, "metadata": {**valid["metadata"], "trusted_catalog_match": False}}
+    assert classify_listing_image(uncertain, source_type="amazon_vine", condition="New")["ebay_eligible"] is False
+    assert classify_listing_image(valid, source_type="amazon_vine", condition="Used")["ebay_eligible"] is False
 
 
 def test_needs_review_implies_publishability_for_same_eBay_evaluator(db_session, monkeypatch):

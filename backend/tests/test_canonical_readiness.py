@@ -40,7 +40,7 @@ def test_legacy_photo_blocker_does_not_poison_canonical_seo_or_bulk_readiness():
     assert "Photos missing" not in seo_blockers
 
 
-def test_legacy_ebay_image_submission_gate_does_not_block_vine_operator_review(db_session):
+def test_legacy_ebay_image_submission_gate_keeps_vine_out_of_ready_for_approval(db_session):
     user = User(email="readiness-vine-ebay-image-gate@example.com")
     db_session.add(user)
     db_session.flush()
@@ -113,8 +113,8 @@ def test_legacy_ebay_image_submission_gate_does_not_block_vine_operator_review(d
 
     result = canonical_listing_readiness(listing, marketplace="ebay")
 
-    assert result["queue"] == "NEEDS_REVIEW"
-    assert result["review_required"] is True
+    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["review_required"] is False
     assert result["publishable"] is False
     assert result["destination_publishable"] is False
     assert any("image redistribution authorization" in str(reason).lower() for reason in result["destination_blocking_reasons"])
@@ -704,7 +704,7 @@ def test_fresh_passing_destination_is_required_for_needs_review(db_session):
     assert result["reviewable_destinations"] == ["ebay"]
 
 
-def test_stale_facebook_session_check_does_not_block_product_review(db_session):
+def test_stale_facebook_session_block_keeps_listing_out_of_ready_for_approval(db_session):
     user = User(email="readiness-facebook-session-expired@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, processing_state="complete", status="PUBLISHED", ebay_listing_id="source-ebay-123", needs_review=True,
@@ -721,14 +721,14 @@ def test_stale_facebook_session_check_does_not_block_product_review(db_session):
     )
     _stamp_current_preflight(listing)
     result = canonical_listing_readiness(listing, marketplace="facebook")
-    assert result["review_required"] is True
+    assert result["review_required"] is False
     assert result["reviewable_destinations"] == ["facebook"]
     assert result["remote_live"] is True
     assert result["destination_remote_live"] is False
-    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["queue"] == "NEEDS_ATTENTION"
     assert canonical_listing_readiness(listing)["queue"] == "PUBLISHED"
     assert _compute_listing_bucket(listing, {"source-ebay-123"}) == "published"
-    assert _compute_listing_bucket(listing, {"source-ebay-123"}, marketplace="facebook") == "review"
+    assert _compute_listing_bucket(listing, {"source-ebay-123"}, marketplace="facebook") == "needs_attention"
     assert _matches_marketplace_filter(listing, "facebook", {"source-ebay-123"}) is True
     unrelated = Listing(ebay_listing_id="source-ebay-elsewhere")
     assert _matches_marketplace_filter(unrelated, "facebook", set()) is False

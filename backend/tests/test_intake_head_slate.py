@@ -1811,6 +1811,23 @@ def test_google_photos_passes_bounded_scroll_rounds_to_browser_child(monkeypatch
     assert result.enumeration_complete is False
 
 
+def test_google_photos_preserves_explicit_public_album_access_failure(monkeypatch):
+    class CompletedChild:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ('{"tiles": [], "complete": false, "interrupted": true, "interruption_reason": "provider_authentication_required", "rounds": 0, "visible_provider_count": 0}', '')
+
+    monkeypatch.setattr(google_photos_module.subprocess, 'Popen', lambda *args, **kwargs: CompletedChild())
+    result = GooglePhotosService().extract_photo_entries_via_playwright_result(
+        'https://photos.google.com/share/test', overall_timeout_seconds=45,
+    )
+
+    assert result.interrupted is True
+    assert result.enumeration_complete is False
+    assert result.interruption_reason == 'provider_authentication_required'
+
+
 class _FakeHttpxResponse:
     def __init__(self, text: str):
         self.text = text
@@ -2212,6 +2229,52 @@ def test_monitor_google_album_uses_incremental_reconciliation_without_full_stabi
 
     assert result['draft_stabilization']['passes'] == 0
     assert result['draft_stabilization']['skipped'] == 'incremental_reconciliation_handles_affected_items'
+
+
+def test_operator_google_sync_forces_bounded_newest_scan_even_when_full_scan_is_due(db_session, monkeypatch):
+    user = _create_user(db_session, email='google-newest-first-sync@example.com')
+    service = IntakeSlateService()
+    album_url = 'https://photos.app.goo.gl/newest-first-sync'
+    service.save_settings(db=db_session, user=user, payload={
+        'enabled': True, 'album_url': album_url, 'auto_draft_listing': False,
+    })
+    state = service._source_state_for(
+        db_session, user_id=user.id, provider='google_photos', source_key=service._album_identifier(album_url),
+    )
+    state.last_full_enumeration_at = datetime.now(UTC) - timedelta(days=20)
+    db_session.add(state)
+    db_session.commit()
+    calls = []
+    monkeypatch.setattr(service.google_photos, 'enumerate_photo_entries', lambda _url, **kwargs: (
+        calls.append(kwargs) or GooglePhotoEnumeration([], enumeration_complete=True, provider_item_count=0)
+    ))
+    monkeypatch.setattr(service, '_claim_source_poll_lease', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(service, '_heartbeat_source_poll_lease', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(service, '_release_source_poll_lease', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service, 'process_reconciliation_jobs', lambda *_args, **_kwargs: [])
+
+    service.monitor_google_album(db_session, user=user, newest_only=True)
+
+    db_session.refresh(state)
+    assert calls[0]['max_scroll_rounds'] == 30
+    assert state.enumeration_progress_json['scan_mode'] == 'incremental_newest_first'
+    assert state.enumeration_progress_json['operator_requested_newest_sync'] is True
+
+
+def test_operator_google_sync_api_queues_newest_scan(db_session, monkeypatch):
+    user = _create_user(db_session, email='google-sync-api-queue@example.com')
+    monkeypatch.setattr(intake_api.service, 'settings_for_user', lambda _user: {
+        'enabled': True, 'album_url': 'https://photos.app.goo.gl/test',
+    })
+    queued = []
+    monkeypatch.setattr(intake_api.drain_intake_provider_media_task, 'apply_async', lambda **kwargs: (
+        queued.append(kwargs) or type('Task', (), {'id': 'google-task-test'})()
+    ))
+
+    result = intake_api.run_intake_monitor(db_session, user)
+
+    assert result['result']['queued'] is True
+    assert queued == [{'args': [user.id, True], 'countdown': 1}]
 
 
 def test_monitor_google_album_reuses_exact_durable_media_when_lazy_tile_has_no_url(db_session, monkeypatch):

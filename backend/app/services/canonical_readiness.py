@@ -524,7 +524,7 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
         listing_images=listing_images,
         condition_data=getattr(listing, "condition_data", None),
         shipping_profile=usable_shipping_profile,
-        listing={"category_id": getattr(listing, "category_id", None), "category_suggestion": getattr(listing, "category_suggestion", None), "listing_price": getattr(listing, "listing_price", None), "suggested_price": getattr(listing, "suggested_price", None)},
+        listing={"category_id": getattr(listing, "category_id", None), "category_suggestion": getattr(listing, "category_suggestion", None), "listing_price": getattr(listing, "listing_price", None), "suggested_price": getattr(listing, "suggested_price", None), "source_metadata": getattr(listing, "source_metadata", None) or {}, "condition": getattr(listing, "condition", None)},
         source_type=source_type_value,
     )
     shipping_checklist = base.get("shipping_checklist") if isinstance(base.get("shipping_checklist"), dict) else {}
@@ -769,6 +769,7 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
         machine_pricing_pending = False
     if not target_markets:
         blockers.append("Select an intended marketplace and run a fresh preflight before review")
+    scheduled_retry_for_preflight = False
     if target_markets and not product_preflight_ready:
         # A check is Processing only while an actual asynchronous item job is
         # running. A completed/idle row with missing or stale preflight needs
@@ -1237,7 +1238,19 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
     # Canonical completeness alone is not enough: otherwise the Listings queue
     # can advertise a row as reviewable and the next publish click discovers a
     # blocker that PosterPro could have found first.
-    destination_preflight_pending = bool(target_markets and not product_preflight_ready and not destination_remote_live)
+    destination_preflight_pending = bool(
+        target_markets
+        and not destination_remote_live
+        and (
+            not product_preflight_ready
+            or any(
+                product_validated_destinations.get(target)
+                and not execution_fresh_destinations.get(target)
+                and not (preflight_rows.get(target) or {}).get("blockers")
+                for target in target_markets
+            )
+        )
+    )
     if machine_pricing_pending and processing_state not in {"failed", "error"} and not destination_remote_live:
         # Missing comps/confidence is still PosterPro work. It must not be
         # presented as a human blocker merely because an earlier worker marked
@@ -1468,10 +1481,27 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
     # Needs Review is a technical hand-off, not a generic content queue. At
     # least one intended destination must have a recent passing preflight, and
     # the actual selling price and shipping setup must be publishable.
+    # “Ready for Approval” is an executable handoff, not a place for drafts
+    # whose destination preflight already knows that submission will fail.
+    # A preparation-only pass may be useful during enrichment, but it cannot
+    # satisfy the operator review queue contract. When a marketplace is
+    # selected, require that destination's fresh, blocker-free execution
+    # preflight. In the aggregate queue, at least one configured destination
+    # must pass independently; a blocker on another destination stays scoped.
+    if marketplace:
+        selected_execution_preflight_ready = bool(
+            execution_fresh_destinations.get(str(marketplace).strip().lower(), False)
+        )
+    else:
+        selected_execution_preflight_ready = any(
+            execution_fresh_destinations.get(target, False)
+            for target in target_markets
+        )
     canonical_review_ready = bool(
         processing_complete
         and base_ready
         and selected_product_preflight_ready
+        and selected_execution_preflight_ready
         and not review_shipping_setup_required
         and not missing_valid_price
     ) and not attention and not canonical_blocking_reasons and not destination_remote_live

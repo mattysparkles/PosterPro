@@ -975,7 +975,12 @@ def _build_ebay_image_urls(listing: Listing) -> list[str]:
     for image in (getattr(listing, "listing_images", None) or []):
         if not isinstance(image, dict) or str(image.get("operator_state") or "").lower() == "rejected":
             continue
-        if not classify_listing_image(image)["ebay_eligible"]:
+        if not classify_listing_image(
+            image,
+            source_type=source_type,
+            source_metadata=(getattr(listing, "source_metadata", None) or {}),
+            condition=(getattr(listing, "condition", None) or ((getattr(listing, "condition_data", None) or {}).get("condition"))),
+        )["ebay_eligible"]:
             continue
         candidate = image.get("storage_path") or image.get("url") or image.get("local_path")
         if candidate:
