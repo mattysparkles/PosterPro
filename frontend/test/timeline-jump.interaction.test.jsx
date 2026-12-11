@@ -5,6 +5,9 @@ import { fireEvent, render, screen, waitFor, cleanup } from "@testing-library/re
 const router = { isReady: true, pathname: "/intake/timeline", query: {}, push: vi.fn(), replace: vi.fn() };
 const fetchTimeline = vi.fn();
 const createRetroactiveSlate = vi.fn();
+const fetchGoogleStatus = vi.fn();
+const fetchIntakeSettings = vi.fn();
+const updateIntakeSettings = vi.fn();
 
 vi.mock("next/router", () => ({ useRouter: () => router }));
 vi.mock("../components/layout/AppShell", () => ({ default: ({ children }) => <div>{children}</div> }));
@@ -17,6 +20,9 @@ vi.mock("../components/ui/select", () => ({ default: (props) => <select {...prop
 vi.mock("../components/ui/checkbox", () => ({ default: ({ label, ...props }) => <label>{label}<input type="checkbox" {...props} /></label> }));
 vi.mock("../lib/api", () => ({
   fetchIntakeTimeline: (...args) => fetchTimeline(...args),
+  fetchGooglePhotosStatus: (...args) => fetchGoogleStatus(...args),
+  fetchIntakeSettings: (...args) => fetchIntakeSettings(...args),
+  updateIntakeSettings: (...args) => updateIntakeSettings(...args),
   fetchTimelineGooglePhotos: vi.fn(async () => ({ items: [] })),
   runIntakeMonitor: vi.fn(), insertTimelineGooglePhoto: vi.fn(), uploadTimelinePhoto: vi.fn(),
   createRetroactiveSlate: (...args) => createRetroactiveSlate(...args), classifyTimelineAssets: vi.fn(), resetTimelineClassifications: vi.fn(),
@@ -40,6 +46,13 @@ describe("real intake timeline Jump To interaction", () => {
     router.replace.mockReset();
     fetchTimeline.mockReset();
     createRetroactiveSlate.mockReset();
+    fetchGoogleStatus.mockResolvedValue({
+      album_total: 12, album_total_exact: true, posterpro_photo_count: 9, missing_photo_count: 3,
+      pending_photo_count: 1, auto_sync_enabled: false, poll_interval_seconds: 300,
+      sync_state: { status: "running", progress: { phase: "scanning_album", scroll_rounds: 4, scan_observed_provider_count: 10 } },
+    });
+    fetchIntakeSettings.mockResolvedValue({ enabled: false, poll_interval_seconds: 300 });
+    updateIntakeSettings.mockImplementation(async (settings) => settings);
     fetchTimeline.mockResolvedValue(response([entry("initial", 262, "1718C")]));
     window.HTMLElement.prototype.scrollIntoView = vi.fn();
     window.scrollTo = vi.fn();
@@ -77,6 +90,18 @@ describe("real intake timeline Jump To interaction", () => {
     fireEvent.change(screen.getByPlaceholderText("85"), { target: { value: "9999" } });
     fireEvent.click(screen.getByRole("button", { name: "Go" }));
     expect(await screen.findByRole("status")).toHaveTextContent("Item Group 9999 was not found.");
+  });
+
+  it("shows album sync counts and saves auto-sync frequency", async () => {
+    render(<IntakeTimeline />);
+    expect(await screen.findByText("12", { selector: "b" })).toBeTruthy();
+    expect(screen.getByText("9", { selector: "b" })).toBeTruthy();
+    expect(screen.getByText("3", { selector: "b" })).toBeTruthy();
+    expect(screen.getByText(/10 photos discovered so far/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Auto-sync this Google Photos album" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Google Photos sync frequency" }), { target: { value: "3600" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save sync settings" }));
+    await waitFor(() => expect(updateIntakeSettings).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, poll_interval_seconds: 3600 })));
   });
 
   it("inserts a Slate immediately between visual neighbors without opening a dialog", async () => {

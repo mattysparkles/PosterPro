@@ -1326,7 +1326,7 @@ class IntakeSlateService:
         elif newest_only:
             full_scan_due = False
         scroll_round_limit = 30 if newest_only or (not full_scan_due and not force_full_scan) else None
-        lease_owner = f"backend-intake-monitor:{os.getpid()}"
+        lease_owner = f"backend-intake-monitor:{os.getpid()}:{uuid4()}"
         if not self._claim_source_poll_lease(
             db,
             source_state=source_state,
@@ -1336,10 +1336,38 @@ class IntakeSlateService:
             return {"skipped": True, "reason": "source_poll_already_running", "source_state_id": source_state.id}
         source_state.last_poll_started_at = datetime.now(UTC)
         source_state.enumeration_generation = int(source_state.enumeration_generation or 0) + 1
+        source_state.enumeration_status = "running"
+        source_state.enumeration_progress_json = {
+            "phase": "starting_album_scan",
+            "scan_mode": "full_reconciliation" if force_full_scan else "incremental_newest_first" if newest_only else "automatic_scan",
+            "scanned_photos": 0,
+            "album_total_exact": bool(source_state.enumeration_complete and source_state.last_full_enumeration_at),
+            "started_at": now_utc.isoformat(),
+        }
         if full_scan_due:
             source_state.scan_complete = False
         db.add(source_state)
         db.commit()
+        def persist_scan_progress(progress: dict[str, Any]) -> None:
+            current = db.get(IntakeSourceState, source_state.id) or source_state
+            existing = dict(current.enumeration_progress_json or {})
+            existing.update(progress)
+            existing.update({
+                "phase": str(progress.get("phase") or "scanning_album"),
+                "scan_mode": "full_reconciliation" if force_full_scan else "incremental_newest_first" if newest_only else "automatic_scan",
+                "album_total_exact": False,
+                "progress_at": datetime.now(UTC).isoformat(),
+            })
+            current.enumeration_status = "running"
+            current.enumeration_progress_json = existing
+            self._heartbeat_source_poll_lease(
+                db,
+                source_state=current,
+                owner=lease_owner,
+                seconds=max(30, int(settings_payload.get("source_poll_lease_seconds") or 300)),
+            )
+            db.add(current)
+            db.commit()
         try:
             try:
                 enumeration = self.google_photos.enumerate_photo_entries(
@@ -1349,6 +1377,7 @@ class IntakeSlateService:
                         max(30, int(settings_payload.get("provider_overall_timeout_seconds") or 180)),
                     ),
                     max_scroll_rounds=scroll_round_limit,
+                    progress_callback=persist_scan_progress,
                 )
             except TypeError:
                 # Legacy adapter fakes and third-party adapters that still
@@ -1631,6 +1660,9 @@ class IntakeSlateService:
             source_state.last_complete_page = "incremental_poll"
             source_state.enumeration_status = "incremental_poll"
         source_state.enumeration_progress_json = {
+            **dict(source_state.enumeration_progress_json or {}),
+            "phase": "processing_discovered_photos" if processing_backlog else source_state.enumeration_status,
+            "album_total_exact": bool(source_state.enumeration_complete and source_state.last_full_enumeration_at),
             "scroll_rounds": enumeration.scroll_rounds,
             "scan_mode": "full_reconciliation" if force_full_scan else "incremental_newest_first" if newest_only or not full_scan_due else "full",
             "operator_requested_newest_sync": bool(newest_only),

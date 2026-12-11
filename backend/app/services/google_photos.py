@@ -2,13 +2,15 @@ import json
 import os
 import re
 import signal
+import tempfile
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import unescape
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
@@ -58,16 +60,20 @@ class GooglePhotosService:
         *,
         overall_timeout_seconds: int = 180,
         max_scroll_rounds: int | None = None,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> GooglePhotoEnumeration:
         with httpx.Client(timeout=30, follow_redirects=True) as client:
             html = client.get(album_url).text
         structured_entries = self.extract_photo_entries_from_html(html, include_raw_fallback=False)
         visible_count = self.extract_album_visible_count_from_html(html)
+        if progress_callback:
+            progress_callback({"phase": "opening_album", "album_count_hint": visible_count})
 
         browser_result = self.extract_photo_entries_via_playwright_result(
             album_url,
             overall_timeout_seconds=overall_timeout_seconds,
             max_scroll_rounds=max_scroll_rounds,
+            progress_callback=progress_callback,
         )
         merged = self._merge_entries(structured_entries, browser_result.entries)
         observed_count = max(visible_count or 0, browser_result.provider_item_count or 0)
@@ -171,11 +177,13 @@ class GooglePhotosService:
         *,
         overall_timeout_seconds: int = 180,
         max_scroll_rounds: int | None = None,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> GooglePhotoEnumeration:
         # The child owns the normal deadline so it can serialize discoveries
         # already collected. The parent timeout is an emergency guard only.
         script = """
 import json
+import os
 import sys
 import time
 from playwright.sync_api import sync_playwright
@@ -183,7 +191,15 @@ from playwright.sync_api import sync_playwright
 album_url = sys.argv[1]
 deadline_seconds = float(sys.argv[2])
 round_limit = max(1, min(250, int(sys.argv[3]))) if len(sys.argv) > 3 and sys.argv[3] else 250
+progress_path = sys.argv[4]
 started_at = time.monotonic()
+
+def write_progress(phase, rounds, collected):
+    payload = {'phase': phase, 'scroll_rounds': rounds, 'scan_observed_provider_count': len(collected)}
+    temporary = progress_path + '.' + str(os.getpid())
+    with open(temporary, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle)
+    os.replace(temporary, progress_path)
 
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(headless=True, args=['--disable-background-networking'])
@@ -206,7 +222,7 @@ with sync_playwright() as playwright:
             body = (page.locator('body').inner_text(timeout=5000) or '').lower()[:2000]
             if status and status >= 400:
                 reason = 'source_http_status:' + str(status)
-            elif any(token in page_url + ' ' + title + ' ' + body for token in ('captcha', 'unusual traffic', 'verify it’s you', 'verify it's you')):
+            elif any(token in page_url + ' ' + title + ' ' + body for token in ('captcha', 'unusual traffic', 'verify it’s you', "verify it's you")):
                 reason = 'provider_access_challenge'
             elif any(token in page_url + ' ' + title for token in ('signin', 'accounts.google.com')):
                 reason = 'provider_authentication_required'
@@ -223,6 +239,7 @@ with sync_playwright() as playwright:
         step = max(int(client_height * 1.25), 1000) if client_height else 1125
         collected, collected_index, stable_rounds, rounds, position = [], {}, 0, 0, 0
         interrupted, interruption_reason = False, None
+        write_progress('scanning_album', rounds, collected)
         while rounds < round_limit and stable_rounds < 3:
             if time.monotonic() - started_at >= deadline_seconds:
                 interrupted, interruption_reason = True, 'deadline'
@@ -277,6 +294,9 @@ with sync_playwright() as playwright:
             stable_rounds = stable_rounds + 1 if at_end and new_count == 0 else 0
             position = actual_position + step
             rounds += 1
+            if rounds % 2 == 0:
+                write_progress('scanning_album', rounds, collected)
+        write_progress('album_scan_complete' if stable_rounds >= 3 and not interrupted else 'album_scan_incomplete', rounds, collected)
         print(json.dumps({
             'tiles': collected,
             'complete': stable_rounds >= 3 and not interrupted,
@@ -289,6 +309,9 @@ with sync_playwright() as playwright:
     finally:
         browser.close()
 """
+        progress_file = tempfile.NamedTemporaryFile(prefix="posterpro-google-scan-", suffix=".json", delete=False)
+        progress_path = progress_file.name
+        progress_file.close()
         try:
             process = subprocess.Popen(
                 [
@@ -298,14 +321,32 @@ with sync_playwright() as playwright:
                     album_url,
                     str(max(5, overall_timeout_seconds - 15)),
                     str(max_scroll_rounds or 250),
+                    progress_path,
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
             )
+            last_progress = None
+            timeout_at = time.monotonic() + overall_timeout_seconds
             try:
-                stdout, stderr = process.communicate(timeout=overall_timeout_seconds)
+                while True:
+                    remaining = timeout_at - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired("playwright", overall_timeout_seconds)
+                    try:
+                        stdout, stderr = process.communicate(timeout=min(1.0, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if progress_callback:
+                            try:
+                                progress = json.loads(Path(progress_path).read_text(encoding="utf-8"))
+                            except (OSError, json.JSONDecodeError):
+                                progress = None
+                            if progress and progress != last_progress:
+                                progress_callback(progress)
+                                last_progress = progress
             except subprocess.TimeoutExpired:
                 # subprocess.run(timeout=...) kills only the Python child. Its
                 # Chromium grandchildren can survive as orphans and accumulate
@@ -316,10 +357,22 @@ with sync_playwright() as playwright:
                     pass
                 process.communicate()
                 return GooglePhotoEnumeration([], enumeration_complete=False, interrupted=True, interruption_reason="overall_timeout")
+            if progress_callback:
+                try:
+                    progress = json.loads(Path(progress_path).read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    progress = None
+                if progress and progress != last_progress:
+                    progress_callback(progress)
         except subprocess.TimeoutExpired:
             return GooglePhotoEnumeration([], enumeration_complete=False, interrupted=True, interruption_reason="overall_timeout")
         except Exception as exc:
             return GooglePhotoEnumeration([], enumeration_complete=False, interrupted=True, interruption_reason=exc.__class__.__name__)
+        finally:
+            try:
+                os.unlink(progress_path)
+            except OSError:
+                pass
         if process.returncode != 0 or not str(stdout or "").strip():
             error_kind = re.search(r"\b([A-Za-z][A-Za-z0-9_]*(?:Error|Exception))\b", str(stderr or ""))
             safe_stderr = re.sub(r"https?://\S+", "<url>", str(stderr or "")).strip().splitlines()

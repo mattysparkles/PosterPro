@@ -33,6 +33,7 @@ from app.models.models import (
     VineImageRecoveryJob,
     StorageUnitBatch,
     IntakeSlate,
+    IntakeSourceState,
     User,
 )
 from app.services.listing_workspace import normalize_marketplace_data
@@ -519,10 +520,23 @@ def queue_due_intake_syncs_task() -> dict[str, Any]:
             source_url = str(settings_payload.get("album_url") or settings_payload.get("folder_id") or "").strip()
             if not source_url:
                 continue
-            last_synced = service._parse_datetime(settings_payload.get("last_synced_at"))  # noqa: SLF001
             poll_seconds = max(60, int(settings_payload.get("poll_interval_seconds") or 300))
-            if last_synced and (now - last_synced.astimezone(UTC)).total_seconds() < poll_seconds:
-                continue
+            source_state = db.execute(select(IntakeSourceState).where(
+                IntakeSourceState.user_id == user.id,
+                IntakeSourceState.provider == "google_photos",
+                IntakeSourceState.source_key == service._album_identifier(source_url),  # noqa: SLF001
+            )).scalars().first()
+            if source_state:
+                lease_expiry = source_state.poll_lease_expires_at
+                if lease_expiry and lease_expiry.tzinfo is None:
+                    lease_expiry = lease_expiry.replace(tzinfo=UTC)
+                if lease_expiry and lease_expiry > now:
+                    continue
+                attempted_at = source_state.last_poll_completed_at or source_state.last_poll_started_at
+                if attempted_at and attempted_at.tzinfo is None:
+                    attempted_at = attempted_at.replace(tzinfo=UTC)
+                if attempted_at and (now - attempted_at.astimezone(UTC)).total_seconds() < poll_seconds:
+                    continue
             drain_intake_provider_media_task.apply_async(args=[user.id], countdown=1)
             queued_user_ids.append(int(user.id))
         return {"queued": len(queued_user_ids), "queued_user_ids": queued_user_ids}

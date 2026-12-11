@@ -11,6 +11,9 @@ import Select from "../../components/ui/select";
 import Checkbox from "../../components/ui/checkbox";
 import {
   fetchIntakeTimeline,
+  fetchIntakeSettings,
+  updateIntakeSettings,
+  fetchGooglePhotosStatus,
   fetchTimelineGooglePhotos,
   runIntakeMonitor,
   insertTimelineGooglePhoto,
@@ -145,6 +148,10 @@ export default function IntakeTimeline() {
   const [googleAlbumUrl, setGoogleAlbumUrl] = useState("");
   const [googlePhotos, setGooglePhotos] = useState([]);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [googleStatus, setGoogleStatus] = useState(null);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(false);
+  const [syncIntervalSeconds, setSyncIntervalSeconds] = useState(300);
+  const [savingSyncSettings, setSavingSyncSettings] = useState(false);
   const [jumpGroup, setJumpGroup] = useState("");
   const [jumpPhoto, setJumpPhoto] = useState("");
   const uploadInputRef = useRef(null);
@@ -162,6 +169,50 @@ export default function IntakeTimeline() {
 
   useEffect(() => { itemsRef.current = items; }, [items]);
   useEffect(() => { selectedRef.current = selected; }, [selected]);
+
+  const refreshGoogleStatus = useCallback(async () => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    try {
+      const status = await fetchGooglePhotosStatus();
+      setGoogleStatus(status || null);
+    } catch (error) {
+      setGoogleStatus((current) => current || { last_error: error?.message || "Could not load Google Photos sync status." });
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    Promise.all([fetchGooglePhotosStatus(), fetchIntakeSettings()]).then(([status, settings]) => {
+      if (!alive) return;
+      setGoogleStatus(status || null);
+      setAutoSyncEnabled(Boolean(settings?.enabled));
+      setSyncIntervalSeconds(Number(settings?.poll_interval_seconds || 300));
+    }).catch((error) => {
+      if (alive) setGoogleStatus((current) => current || { last_error: error?.message || "Could not load Google Photos sync status." });
+    });
+    const timer = window.setInterval(() => { void refreshGoogleStatus(); }, 5000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [refreshGoogleStatus]);
+
+  const saveGoogleSyncSettings = async () => {
+    setSavingSyncSettings(true);
+    try {
+      const existing = await fetchIntakeSettings();
+      const saved = await updateIntakeSettings({
+        ...existing,
+        enabled: Boolean(autoSyncEnabled),
+        poll_interval_seconds: Number(syncIntervalSeconds),
+      });
+      setAutoSyncEnabled(Boolean(saved?.enabled));
+      setSyncIntervalSeconds(Number(saved?.poll_interval_seconds || syncIntervalSeconds));
+      setFeedback(autoSyncEnabled ? "Google Photos auto-sync settings saved." : "Google Photos auto-sync is off; manual sync remains available.");
+      void refreshGoogleStatus();
+    } catch (error) {
+      setFeedback(error?.message || "Could not save Google Photos auto-sync settings.");
+    } finally {
+      setSavingSyncSettings(false);
+    }
+  };
 
   useLayoutEffect(() => {
     if (pendingViewRestoreRef.current) {
@@ -413,12 +464,21 @@ export default function IntakeTimeline() {
     try {
       const result = await runIntakeMonitor();
       setFeedback(result?.result?.message || "Google Photos sync queued. New images will appear at the start of the timeline.");
+      void refreshGoogleStatus();
     } catch (error) {
       setFeedback(error?.message || "Could not start Google Photos sync.");
     } finally {
       setBusy(false);
     }
   };
+
+  const syncProgress = googleStatus?.sync_state || {};
+  const syncProgressData = syncProgress.progress || {};
+  const albumTotal = googleStatus?.album_total_exact ? Number(googleStatus.album_total || 0) : null;
+  const posterPhotos = Number(googleStatus?.posterpro_photo_count || 0);
+  const missingPhotos = googleStatus?.missing_photo_count == null ? null : Number(googleStatus.missing_photo_count);
+  const syncRunning = syncProgress.status === "running";
+  const progressPercent = albumTotal > 0 ? Math.min(100, Math.round((posterPhotos / albumTotal) * 100)) : 0;
 
   const toggleSelected = (id) => setSelectedIds((current) =>
     current.includes(id) ? current.filter((value) => value !== id) : [...current, id],
@@ -750,6 +810,30 @@ export default function IntakeTimeline() {
     <AppShell>
       <div className="space-y-6">
         <PageHeader title="Photo Timeline" description="Review photo groups and their associated Slates. Newest first is the default; timeline order never changes which item owns a photo." />
+        <SectionPanel title="Google Photos sync" description="Compare the connected album with photos saved in PosterPro. A complete album total is shown only after PosterPro finishes a full scan.">
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+              <span>Google album: <b>{albumTotal == null ? (syncRunning ? `scanning · ${Number(googleStatus?.album_scanned_so_far || 0).toLocaleString()} seen so far` : "total not confirmed yet") : albumTotal.toLocaleString()}</b></span>
+              <span>In PosterPro: <b>{posterPhotos.toLocaleString()}</b></span>
+              <span>Missing: <b>{missingPhotos == null ? (syncRunning ? "calculating during full scan" : "run a full sync to calculate") : missingPhotos.toLocaleString()}</b></span>
+              {Number(googleStatus?.pending_photo_count || 0) > 0 && <span>Still downloading: <b>{Number(googleStatus.pending_photo_count).toLocaleString()}</b></span>}
+              <span className={`rounded-full px-2 py-1 text-xs font-bold ${syncRunning ? "bg-blue-100 text-blue-900" : "bg-slate-100 text-slate-700"}`} aria-live="polite">{syncRunning ? "Sync in progress" : String(syncProgress.status || "Not synced").replaceAll("_", " ")}</span>
+            </div>
+            {albumTotal != null && <div aria-label="Google Photos sync progress" className="h-2 overflow-hidden rounded-full bg-slate-200"><div className="h-full rounded-full bg-blue-600 transition-all" style={{ width: `${progressPercent}%` }} /></div>}
+            {syncRunning && <p className="text-xs text-slate-600">{syncProgressData.phase === "scanning_album" ? `Scanning the album · ${Number(syncProgressData.scroll_rounds || 0)} scroll passes · ${Number(syncProgressData.scan_observed_provider_count || googleStatus?.album_scanned_so_far || 0).toLocaleString()} photos discovered so far` : "Opening the album and preparing the scan…"}</p>}
+            {googleStatus?.last_error && <p className="text-xs text-amber-800">Latest sync note: {googleStatus.last_error}</p>}
+            <div className="flex flex-wrap items-end gap-4 border-t border-slate-200 pt-3">
+              <Checkbox label="Auto-sync this Google Photos album" checked={autoSyncEnabled} onChange={(event) => setAutoSyncEnabled(event.target.checked)} />
+              <label className="text-sm font-medium text-slate-700">Sync frequency
+                <Select aria-label="Google Photos sync frequency" value={String(syncIntervalSeconds)} onChange={(event) => setSyncIntervalSeconds(Number(event.target.value))} className="ml-2 h-10 w-auto min-w-44 py-1 text-sm">
+                  <option value="300">Every 5 minutes</option><option value="900">Every 15 minutes</option><option value="1800">Every 30 minutes</option><option value="3600">Every hour</option><option value="21600">Every 6 hours</option><option value="86400">Every 24 hours</option>
+                </Select>
+              </label>
+              <Button type="button" variant="outline" onClick={() => void saveGoogleSyncSettings()} disabled={savingSyncSettings}>{savingSyncSettings ? "Saving…" : "Save sync settings"}</Button>
+              <Button type="button" onClick={() => void syncLatestPhotos()} disabled={busy || syncRunning}>{syncRunning ? "Syncing…" : "Sync album now"}</Button>
+            </div>
+          </div>
+        </SectionPanel>
         <SectionPanel title="Intake timeline" description="Photo membership and Slate identity stay attached to the item group. Add or insert photos and Slates retroactively without changing capture timestamps.">
           <div className="pp-timeline-toolbar mb-4 rounded-xl border border-slate-200 bg-slate-50 p-3">
               <div className="pp-timeline-toolbar-main">
@@ -784,7 +868,6 @@ export default function IntakeTimeline() {
                 <span>{items.length.toLocaleString()} loaded</span>
               </div>
               <div className="pp-timeline-actions">
-                <Button type="button" variant="outline" onClick={() => void syncLatestPhotos()} disabled={loading || busy}>Sync Google Photos</Button>
                 <Button type="button" variant="outline" onClick={() => void refresh()} disabled={loading || busy}>Refresh</Button>
                 <details className="relative">
                   <summary className="cursor-pointer list-none rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700 shadow-sm">Advanced</summary>

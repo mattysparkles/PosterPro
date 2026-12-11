@@ -1806,7 +1806,10 @@ def test_google_photos_passes_bounded_scroll_rounds_to_browser_child(monkeypatch
         max_scroll_rounds=30,
     )
 
-    assert calls[0][0][0][-1] == '30'
+    assert calls[0][0][0][-2] == '30'
+    # The child program is embedded as a string, so normal module compilation
+    # cannot catch syntax or missing-import regressions in the actual scanner.
+    compile(calls[0][0][0][2], "posterpro-google-photos-child", "exec")
     assert result.provider_scan_complete is False
     assert result.enumeration_complete is False
 
@@ -1826,6 +1829,94 @@ def test_google_photos_preserves_explicit_public_album_access_failure(monkeypatc
     assert result.interrupted is True
     assert result.enumeration_complete is False
     assert result.interruption_reason == 'provider_authentication_required'
+
+
+def test_google_photos_status_distinguishes_confirmed_album_total_and_saved_photos(db_session):
+    user = _create_user(db_session, email="timeline-sync-status@example.com")
+    service = IntakeSlateService()
+    album_url = "https://photos.google.com/share/album-status-test"
+    service.save_settings(db=db_session, user=user, payload={
+        "album_url": album_url,
+        "enabled": True,
+        "poll_interval_seconds": 900,
+    })
+    source_key = service._album_identifier(album_url)
+    source = IntakeSourceState(
+        user_id=user.id,
+        provider="google_photos",
+        source_key=source_key,
+        enumeration_complete=True,
+        provider_visible_count=10,
+        enumeration_status="complete",
+        enumeration_progress_json={"phase": "complete", "scan_observed_provider_count": 10},
+    )
+    db_session.add(source)
+    db_session.flush()
+    for index in range(6):
+        db_session.add(IntakePhoto(
+            user_id=user.id,
+            source_provider="google_photos",
+            source_photo_id=f"status-photo-{index}",
+            source_album_id=source_key,
+            local_path=f"/tmp/status-photo-{index}.jpg",
+        ))
+    db_session.add(IntakeProviderMedia(
+        user_id=user.id,
+        source_state_id=source.id,
+        provider="google_photos",
+        source_key=source_key,
+        provider_media_id="status-pending-1",
+        metadata_fingerprint="status-fingerprint",
+        processing_status="discovered",
+    ))
+    db_session.commit()
+
+    status = intake_api._google_photos_status(user, db_session)
+
+    assert status["album_total"] == 10
+    assert status["album_total_exact"] is True
+    assert status["posterpro_photo_count"] == 6
+    assert status["missing_photo_count"] == 4
+    assert status["pending_photo_count"] == 1
+    assert status["auto_sync_enabled"] is True
+    assert status["poll_interval_seconds"] == 900
+
+
+def test_google_photos_auto_sync_scheduler_skips_an_active_album_lease(db_session, monkeypatch):
+    from app.workers import tasks
+
+    user = _create_user(db_session, email="timeline-sync-scheduler@example.com")
+    service = IntakeSlateService()
+    album_url = "https://photos.google.com/share/scheduler-test"
+    service.save_settings(db=db_session, user=user, payload={"album_url": album_url, "enabled": True, "poll_interval_seconds": 300})
+    state = IntakeSourceState(
+        user_id=user.id,
+        provider="google_photos",
+        source_key=service._album_identifier(album_url),
+        poll_lease_owner="active-worker",
+        poll_lease_expires_at=datetime.now(UTC) + timedelta(minutes=2),
+    )
+    db_session.add(state)
+    db_session.commit()
+
+    class SessionProxy:
+        def __getattr__(self, name):
+            return getattr(db_session, name)
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(tasks, "SessionLocal", SessionProxy)
+    monkeypatch.setattr(IntakeSlateService, "settings_for_user", lambda _self, _user: {
+        "enabled": True, "album_url": album_url, "poll_interval_seconds": 300,
+    })
+    queued = []
+    monkeypatch.setattr(tasks.drain_intake_provider_media_task, "apply_async", lambda **kwargs: queued.append(kwargs))
+
+    result = tasks.queue_due_intake_syncs_task.run()
+
+    assert result["queued"] == 0
+    assert queued == []
 
 
 class _FakeHttpxResponse:
@@ -2111,11 +2202,12 @@ def test_monitor_uses_drive_link_fallback_when_album_url_missing(db_session, mon
             'captured_at': None,
             'uploaded_at': None,
         }]
-    monkeypatch.setattr(
-        service.google_photos,
-        'enumerate_photo_entries',
-        lambda _source_url: GooglePhotoEnumeration(entries, enumeration_complete=True),
-    )
+    def fake_enumerate(_source_url, *, progress_callback=None, **_kwargs):
+        if progress_callback:
+            progress_callback({"phase": "scanning_album", "scroll_rounds": 2, "scan_observed_provider_count": 4})
+        return GooglePhotoEnumeration(entries, enumeration_complete=True, provider_item_count=4)
+
+    monkeypatch.setattr(service.google_photos, 'enumerate_photo_entries', fake_enumerate)
     monkeypatch.setattr(service.storage, 'save_from_url', lambda *_args, **_kwargs: image_path)
 
     result = service.monitor_google_album(db_session, user=user)
@@ -2123,6 +2215,9 @@ def test_monitor_uses_drive_link_fallback_when_album_url_missing(db_session, mon
     assert result['imported'] == 1
     assert result['slates_detected'] == 0
     assert db_session.query(IntakePhoto).count() == 1
+    source_state = db_session.execute(select(IntakeSourceState).where(IntakeSourceState.user_id == user.id)).scalars().first()
+    assert source_state.enumeration_progress_json["scan_observed_provider_count"] == 4
+    assert source_state.enumeration_progress_json["phase"] == "caught_up"
     saved_settings = service.settings_for_user(user)
     assert saved_settings['folder_id'] == 'https://drive.google.com/drive/folders/drive-link-example'
 
@@ -2264,7 +2359,7 @@ def test_operator_google_sync_forces_bounded_newest_scan_even_when_full_scan_is_
 def test_operator_google_sync_api_queues_full_album_reconciliation(db_session, monkeypatch):
     user = _create_user(db_session, email='google-sync-api-queue@example.com')
     monkeypatch.setattr(intake_api.service, 'settings_for_user', lambda _user: {
-        'enabled': True, 'album_url': 'https://photos.app.goo.gl/test',
+        'enabled': False, 'album_url': 'https://photos.app.goo.gl/test',
     })
     queued = []
     monkeypatch.setattr(intake_api.drain_intake_provider_media_task, 'apply_async', lambda **kwargs: (
