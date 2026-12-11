@@ -1919,6 +1919,32 @@ def test_google_photos_auto_sync_scheduler_skips_an_active_album_lease(db_sessio
     assert queued == []
 
 
+def test_intake_drain_task_does_not_double_dispatch_provider_backlog(db_session, monkeypatch):
+    from app.workers import tasks
+
+    user = _create_user(db_session, email="timeline-sync-single-successor@example.com")
+
+    class SessionProxy:
+        def __getattr__(self, name):
+            return getattr(db_session, name)
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(tasks, "SessionLocal", SessionProxy)
+    monkeypatch.setattr(IntakeSlateService, "monitor_google_album", lambda *_args, **_kwargs: {
+        "enumeration_complete": False,
+        "processing_backlog_count": 12,
+    })
+    queued = []
+    monkeypatch.setattr(tasks.drain_intake_provider_media_task, "apply_async", lambda **kwargs: queued.append(kwargs))
+
+    result = tasks.drain_intake_provider_media_task.run(user.id)
+
+    assert result["processing_backlog_count"] == 12
+    assert queued == []
+
+
 class _FakeHttpxResponse:
     def __init__(self, text: str):
         self.text = text
@@ -2417,7 +2443,10 @@ def test_explicit_google_sync_uses_full_bounded_album_scan(db_session, monkeypat
     service.monitor_google_album(db_session, user=user, force_full_scan=True)
 
     db_session.refresh(state)
-    assert calls == [{'overall_timeout_seconds': 180, 'max_scroll_rounds': None}]
+    assert len(calls) == 1
+    assert calls[0]["overall_timeout_seconds"] == 180
+    assert calls[0]["max_scroll_rounds"] is None
+    assert callable(calls[0]["progress_callback"])
     assert state.enumeration_progress_json['scan_mode'] == 'full_reconciliation'
     assert state.enumeration_progress_json['operator_requested_full_sync'] is True
 

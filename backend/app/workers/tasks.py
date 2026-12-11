@@ -1804,11 +1804,9 @@ def drain_intake_provider_media_task(
         result = IntakeSlateService().monitor_google_album(
             db, user=user, newest_only=bool(newest_only), force_full_scan=bool(force_full_scan)
         )
-        if int(result.get("processing_backlog_count") or 0) > 0:
-            # One successor task maintains bounded throughput without asking an
-            # operator to press import again.
-            resume_full_scan = bool(force_full_scan and not result.get("enumeration_complete", False))
-            self.apply_async(args=[user_id, bool(newest_only), resume_full_scan], countdown=2)
+        # monitor_google_album owns the single durable successor dispatch for
+        # outstanding provider-media work. Dispatching here as well created
+        # two successors per batch and flooded the queue during long scans.
         return result
     except Exception as exc:
         logger.exception("intake provider media drain failed", extra={"user_id": user_id})
