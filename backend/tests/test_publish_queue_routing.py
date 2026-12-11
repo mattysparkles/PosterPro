@@ -32,6 +32,13 @@ def test_intake_tasks_route_to_consumed_queues_not_unserved_default():
 
 def test_inventory_beat_schedule_uses_bounded_nonoverlapping_google_passes():
     schedule = celery_app.conf.beat_schedule
+    from app.workers.celery_app import celery_app as task_worker_app
+    from app.workers.publish_dispatcher import celery_app as dispatcher_app
+
+    # Importing the isolated dispatcher must not replace the task worker's
+    # inventory/google intake schedule.
+    assert "recover-intake-reconciliation-jobs-every-minute" in task_worker_app.conf.beat_schedule
+    assert "recover-publisher-delivery-every-30-seconds" in dispatcher_app.conf.beat_schedule
     inventory_passes = {
         key: entry for key, entry in schedule.items()
         if entry.get("task") == "resume_incomplete_listings"

@@ -1778,18 +1778,23 @@ def research_google_intake_pricing_task(self, limit: int = 5, dry_run: bool = Fa
 
 
 @celery_app.task(name="drain_intake_provider_media", bind=True, max_retries=None)
-def drain_intake_provider_media_task(self, user_id: int, newest_only: bool = False) -> dict[str, Any]:
+def drain_intake_provider_media_task(
+    self, user_id: int, newest_only: bool = False, force_full_scan: bool = False
+) -> dict[str, Any]:
     """Drain discovery records in chunks; a chunk limit is never an intake stop."""
     db = SessionLocal()
     try:
         user = db.get(User, user_id)
         if user is None:
             return {"processed": 0, "reason": "user_missing"}
-        result = IntakeSlateService().monitor_google_album(db, user=user, newest_only=bool(newest_only))
+        result = IntakeSlateService().monitor_google_album(
+            db, user=user, newest_only=bool(newest_only), force_full_scan=bool(force_full_scan)
+        )
         if int(result.get("processing_backlog_count") or 0) > 0:
             # One successor task maintains bounded throughput without asking an
             # operator to press import again.
-            self.apply_async(args=[user_id, bool(newest_only)], countdown=2)
+            resume_full_scan = bool(force_full_scan and not result.get("enumeration_complete", False))
+            self.apply_async(args=[user_id, bool(newest_only), resume_full_scan], countdown=2)
         return result
     except Exception as exc:
         logger.exception("intake provider media drain failed", extra={"user_id": user_id})

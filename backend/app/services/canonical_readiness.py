@@ -120,6 +120,11 @@ def _product_preflight_pass(row: Any, listing: Any, marketplace: str | None = No
 
 def _changed_preflight_fields(row: Any, listing: Any) -> list[str]:
     """Return changed destination payload fields when field fingerprints exist."""
+    # The full execution fingerprint is authoritative. Some older cache rows
+    # contain malformed/partial field fingerprints; do not call them stale
+    # when the exact serialized publication payload still matches.
+    if _preflight_payload_matches(row, listing):
+        return []
     saved = row.get("payload_field_hashes") if isinstance(row, dict) else None
     if not isinstance(saved, dict) or not saved:
         return []

@@ -6,7 +6,19 @@ category watchdog re-enqueues persisted review-only work onto its dedicated
 posterpro-category queue; it never publishes listings.
 """
 
-from app.workers.celery_app import celery_app
+from celery import Celery
+
+from app.workers.celery_app import celery_app as main_celery_app
+
+# Beat has an intentionally smaller schedule than the task worker's app. Do
+# not mutate the shared worker Celery instance: importing this module from an
+# API/test process otherwise erases the inventory and intake schedules.
+celery_app = Celery(
+    "posterpro-publish-dispatcher",
+    broker=main_celery_app.conf.broker_url,
+    backend=main_celery_app.conf.result_backend,
+)
+celery_app.conf.update(main_celery_app.conf)
 
 celery_app.conf.beat_schedule = {
     "recover-publisher-delivery-every-30-seconds": {

@@ -1283,7 +1283,14 @@ class IntakeSlateService:
                 continue
         return f"{prefix_value}-{max_seq + 1:04d}"
 
-    def monitor_google_album(self, db: Session, *, user: User, newest_only: bool = False) -> dict[str, Any]:
+    def monitor_google_album(
+        self,
+        db: Session,
+        *,
+        user: User,
+        newest_only: bool = False,
+        force_full_scan: bool = False,
+    ) -> dict[str, Any]:
         settings_payload = self.settings_for_user(user)
         source_url = str(settings_payload.get("album_url") or settings_payload.get("folder_id") or "").strip()
         if not source_url:
@@ -1314,9 +1321,11 @@ class IntakeSlateService:
         # newest-first poll. It must not unexpectedly rescan the full album
         # just because the last complete scan is old. Scheduled maintenance
         # polls retain the normal periodic full reconciliation behavior.
-        if newest_only:
+        if force_full_scan:
+            full_scan_due = True
+        elif newest_only:
             full_scan_due = False
-        scroll_round_limit = 30 if newest_only or not full_scan_due else None
+        scroll_round_limit = 30 if newest_only or (not full_scan_due and not force_full_scan) else None
         lease_owner = f"backend-intake-monitor:{os.getpid()}"
         if not self._claim_source_poll_lease(
             db,
@@ -1623,8 +1632,9 @@ class IntakeSlateService:
             source_state.enumeration_status = "incremental_poll"
         source_state.enumeration_progress_json = {
             "scroll_rounds": enumeration.scroll_rounds,
-            "scan_mode": "incremental_newest_first" if newest_only or not full_scan_due else "full",
+            "scan_mode": "full_reconciliation" if force_full_scan else "incremental_newest_first" if newest_only or not full_scan_due else "full",
             "operator_requested_newest_sync": bool(newest_only),
+            "operator_requested_full_sync": bool(force_full_scan),
             "interruption_reason": enumeration.interruption_reason,
             "provider_visible_count": source_state.provider_visible_count,
             "scan_observed_provider_count": enumeration.provider_item_count,

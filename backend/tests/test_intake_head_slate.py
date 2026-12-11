@@ -2261,7 +2261,7 @@ def test_operator_google_sync_forces_bounded_newest_scan_even_when_full_scan_is_
     assert state.enumeration_progress_json['operator_requested_newest_sync'] is True
 
 
-def test_operator_google_sync_api_queues_newest_scan(db_session, monkeypatch):
+def test_operator_google_sync_api_queues_full_album_reconciliation(db_session, monkeypatch):
     user = _create_user(db_session, email='google-sync-api-queue@example.com')
     monkeypatch.setattr(intake_api.service, 'settings_for_user', lambda _user: {
         'enabled': True, 'album_url': 'https://photos.app.goo.gl/test',
@@ -2274,7 +2274,57 @@ def test_operator_google_sync_api_queues_newest_scan(db_session, monkeypatch):
     result = intake_api.run_intake_monitor(db_session, user)
 
     assert result['result']['queued'] is True
-    assert queued == [{'args': [user.id, True], 'countdown': 1}]
+    assert queued == [{'args': [user.id, False, True], 'countdown': 1}]
+
+
+def test_google_photos_watch_action_queues_full_reconciliation(db_session, monkeypatch):
+    import app.api.routes as routes_api
+    from app.workers import tasks
+
+    user = _create_user(db_session, email='google-watch-full-sync@example.com')
+    monkeypatch.setattr(routes_api.intake_slate_service, 'settings_for_user', lambda _user: {
+        'enabled': True, 'album_url': 'https://photos.app.goo.gl/watch-full-sync',
+    })
+    queued = []
+    monkeypatch.setattr(tasks.drain_intake_provider_media_task, 'apply_async', lambda **kwargs: (
+        queued.append(kwargs) or type('Task', (), {'id': 'watch-full-sync'})()
+    ))
+
+    result = routes_api.run_google_photos_watch(db_session, user)
+
+    assert result['result']['scan_mode'] == 'full_reconciliation'
+    assert queued == [{'args': [user.id, False, True], 'countdown': 1}]
+
+
+def test_explicit_google_sync_uses_full_bounded_album_scan(db_session, monkeypatch):
+    user = _create_user(db_session, email='google-sync-full-scan@example.com')
+    service = IntakeSlateService()
+    album_url = 'https://photos.app.goo.gl/full-reconcile-test'
+    service.save_settings(db=db_session, user=user, payload={
+        'enabled': True, 'album_url': album_url, 'auto_draft_listing': False,
+    })
+    state = service._source_state_for(
+        db_session, user_id=user.id, provider='google_photos',
+        source_key=service._album_identifier(album_url),
+    )
+    state.last_full_enumeration_at = datetime.now(UTC)
+    db_session.add(state)
+    db_session.commit()
+    calls = []
+    monkeypatch.setattr(service.google_photos, 'enumerate_photo_entries', lambda _url, **kwargs: (
+        calls.append(kwargs) or GooglePhotoEnumeration([], enumeration_complete=True, provider_item_count=0)
+    ))
+    monkeypatch.setattr(service, '_claim_source_poll_lease', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(service, '_heartbeat_source_poll_lease', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(service, '_release_source_poll_lease', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service, 'process_reconciliation_jobs', lambda *_args, **_kwargs: [])
+
+    service.monitor_google_album(db_session, user=user, force_full_scan=True)
+
+    db_session.refresh(state)
+    assert calls == [{'overall_timeout_seconds': 180, 'max_scroll_rounds': None}]
+    assert state.enumeration_progress_json['scan_mode'] == 'full_reconciliation'
+    assert state.enumeration_progress_json['operator_requested_full_sync'] is True
 
 
 def test_monitor_google_album_reuses_exact_durable_media_when_lazy_tile_has_no_url(db_session, monkeypatch):

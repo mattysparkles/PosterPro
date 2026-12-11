@@ -70,6 +70,7 @@ describe("real Jobs page Details interaction", () => {
     render(<JobsPage />);
 
     const failedDetails = await screen.findByTestId("crosspost-details-739");
+    expect(fetchMarketplaceJobsOverview).toHaveBeenCalledWith({ limit: 25, compact: true });
     fireEvent.click(failedDetails);
     const failedDialog = await screen.findByRole("dialog", { name: "Cross-post job #739" });
     expect(failedDialog).toBeVisible();

@@ -1503,7 +1503,7 @@ def run_intake_monitor(
             raise ValueError("Intake is not enabled for this account.")
         if not str(settings_payload.get("album_url") or settings_payload.get("folder_id") or "").strip():
             raise ValueError("No intake Google Photos album or Drive link is configured.")
-        task = drain_intake_provider_media_task.apply_async(args=[current_user.id, True], countdown=1)
+        task = drain_intake_provider_media_task.apply_async(args=[current_user.id, False, True], countdown=1)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
@@ -1512,7 +1512,7 @@ def run_intake_monitor(
             "queued": True,
             "task_name": "drain_intake_provider_media",
             "task_id": task.id,
-            "message": "Latest-photo sync queued. PosterPro will check the newest album items and update progress here.",
+            "message": "Full Google Photos album sync queued. PosterPro will reconcile the album and update progress here.",
         },
     }
 
@@ -1528,7 +1528,7 @@ def sync_intake_album_truth(
             raise ValueError("Intake is not enabled for this account.")
         if not str(settings_payload.get("album_url") or settings_payload.get("folder_id") or "").strip():
             raise ValueError("No intake Google Photos album or Drive link is configured.")
-        task = drain_intake_provider_media_task.apply_async(args=[current_user.id, True], countdown=1)
+        task = drain_intake_provider_media_task.apply_async(args=[current_user.id, False, True], countdown=1)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
@@ -1536,7 +1536,7 @@ def sync_intake_album_truth(
             "queued": True,
             "task_name": "drain_intake_provider_media",
             "task_id": task.id,
-            "message": "Intake album truth sync queued for the worker.",
+            "message": "Full Google Photos album reconciliation queued for the worker.",
         },
         "queue": {
             "batches": 0,

@@ -1904,7 +1904,7 @@ def run_google_photos_watch(
             raise ValueError("No intake Google Photos album or Drive link is configured.")
         from app.workers.tasks import drain_intake_provider_media_task
 
-        task = drain_intake_provider_media_task.apply_async(args=[current_user.id, True], countdown=1)
+        task = drain_intake_provider_media_task.apply_async(args=[current_user.id, False, True], countdown=1)
         return {
             "watch": {
                 "enabled": bool(settings_payload.get("enabled")),
@@ -1917,8 +1917,8 @@ def run_google_photos_watch(
             "result": {
                 "queued": True,
                 "task_id": task.id,
-                "scan_mode": "incremental_newest_first",
-                "message": "Latest-photo sync queued. Progress is available from the Google Photos status panel.",
+                "scan_mode": "full_reconciliation",
+                "message": "Full album sync queued. PosterPro will reconcile the configured album and download newly discovered photos.",
             },
         }
     except Exception as exc:

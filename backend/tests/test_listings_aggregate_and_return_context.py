@@ -282,7 +282,14 @@ def test_price_correction_can_restore_review_when_other_gates_pass():
         marketplace_data={
             "targets": ["ebay"],
             "pricing_analysis": {"provenance": "vine_etv_fallback"},
-            "marketplace_preflight": {"by_marketplace": {"ebay": {"status": "ready", "stale": False, "blockers": []}}},
+            "marketplace_preflight": {"by_marketplace": {"ebay": {
+                "status": "ready", "stale": False, "blockers": [],
+                "category_summary": {"category_id": "123", "leaf_verified": True},
+                "policy_summary": {"fulfillment_policy_id": "policy-free", "fulfillment_policy_validation": {
+                    "valid": True, "policy_id": "policy-free", "buyer_pays_shipping": False,
+                    "free_shipping": True, "services": [{"service": "Ground Advantage", "free_shipping": True}],
+                }},
+            }}},
         },
     )
     assert canonical_listing_readiness(listing)["queue"] == "NEEDS_ATTENTION"

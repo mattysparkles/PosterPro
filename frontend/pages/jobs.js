@@ -67,6 +67,16 @@ function formatExactTime(value) {
   }).format(new Date(value));
 }
 
+function readCachedJobsOverview() {
+  if (typeof window === "undefined") return null;
+  try {
+    const value = JSON.parse(window.sessionStorage.getItem("posterpro.jobs.overview") || "null");
+    return value && typeof value === "object" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 function startCase(value) {
   return String(value || "")
     .replace(/[_-]+/g, " ")
@@ -204,17 +214,10 @@ export default function JobsPage() {
     includeStorageBatches: false,
     includeListingTemplates: false,
   });
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !readCachedJobsOverview());
   const [activeTab, setActiveTab] = useState("crosspost");
   const [statusFilter, setStatusFilter] = useState("");
-  const [jobsOverview, setJobsOverview] = useState(() => {
-    if (typeof window === "undefined") return { import_jobs: [], crosspost_jobs: [] };
-    try {
-      return JSON.parse(window.sessionStorage.getItem("posterpro.jobs.overview") || "null") || { import_jobs: [], crosspost_jobs: [] };
-    } catch {
-      return { import_jobs: [], crosspost_jobs: [] };
-    }
-  });
+  const [jobsOverview, setJobsOverview] = useState(() => readCachedJobsOverview() || { import_jobs: [], crosspost_jobs: [] });
   const [assistedJobs, setAssistedJobs] = useState([]);
   const [retrying, setRetrying] = useState({});
   const [canceling, setCanceling] = useState({});
@@ -318,12 +321,13 @@ export default function JobsPage() {
   const load = async ({ background = false } = {}) => {
     if (loadInFlight.current) return;
     loadInFlight.current = true;
-    setLoading(true);
-    setLoadError("");
-    setProcessingHealthError("");
+    if (!background) {
+      setLoading(true);
+      setLoadError("");
+    }
     try {
       const [jobsData, healthData, retentionData] = await Promise.allSettled([
-        fetchMarketplaceJobsOverview({ limit: 100, compact: true }),
+        fetchMarketplaceJobsOverview({ limit: 25, compact: true }),
         fetchProcessingHealth(),
         fetchMediaRetentionQueue({ limit: 100 }),
       ]);
@@ -332,6 +336,7 @@ export default function JobsPage() {
       }
       const nextOverview = jobsData.value || { import_jobs: [], crosspost_jobs: [] };
       setJobsOverview(nextOverview);
+      setLoadError("");
       setQueuePaused(Boolean(nextOverview.queue_control?.paused));
       const assistedData = await fetchAssistedMarketplaceJobs().catch(() => []);
       setAssistedJobs(Array.isArray(assistedData) ? assistedData : []);
@@ -346,8 +351,10 @@ export default function JobsPage() {
         setMediaRetention(retentionData.value || { items: [], total: 0 });
       }
     } catch (error) {
-      setLoadError(error.message || "Failed to load jobs overview.");
-      if (!background) toast.error(error.message);
+      if (!background || (!jobsOverview?.crosspost_jobs?.length && !jobsOverview?.import_jobs?.length)) {
+        setLoadError(error.message || "Failed to load jobs overview.");
+        if (!background) toast.error(error.message);
+      }
     } finally {
       setLoading(false);
       loadInFlight.current = false;

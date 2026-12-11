@@ -432,7 +432,7 @@ async def test_bulk_preflight_result_is_durable_and_matches_listing_detail(async
     def passing_preflight(_self, _db, listing, marketplace):
         payload = build_marketplace_payload(listing, marketplace)
         from app.services.shipping_profitability_policy import ebay_fulfillment_policy_for_price
-        policy_id = ebay_fulfillment_policy_for_price(float(listing.listing_price))
+        policy_id = ebay_fulfillment_policy_for_price(float(listing.listing_price)) or "policy-test-free"
         return {
             "listing_id": listing.id,
             "marketplace": marketplace,
