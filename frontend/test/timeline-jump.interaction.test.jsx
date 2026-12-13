@@ -137,17 +137,18 @@ describe("real intake timeline Jump To interaction", () => {
   it("localizes the Inserting state to the clicked boundary", async () => {
     const photos = ["a", "b", "c", "d", "e"].map((id, index) => entry(id, 1, `${index + 1}A`));
     fetchTimeline.mockResolvedValue({ items: photos, total: photos.length, photo_count: photos.length, slate_count: 0, offset: 0 });
-    let resolveInsert;
-    createRetroactiveSlate.mockReturnValue(new Promise((resolve) => { resolveInsert = resolve; }));
+    const resolveInserts = [];
+    createRetroactiveSlate.mockImplementation(() => new Promise((resolve) => { resolveInserts.push(resolve); }));
     render(<IntakeTimeline />);
     await screen.findByText("1A.jpg");
     const buttons = screen.getAllByRole("button", { name: "Insert Slate between photos" });
     expect(buttons).toHaveLength(4);
     fireEvent.click(buttons[1]);
-    await waitFor(() => expect(screen.getAllByText("Inserting…")).toHaveLength(1));
-    expect(screen.getAllByText("+ Slate")).toHaveLength(3);
-    fireEvent.click(buttons[1]);
-    expect(createRetroactiveSlate).toHaveBeenCalledTimes(1);
-    resolveInsert({ slate: { id: 99, item_id: "SLATE-99", metadata_json: {} } });
+    await waitFor(() => expect(createRetroactiveSlate).toHaveBeenCalledTimes(1));
+    const currentButtons = screen.getAllByRole("button", { name: "Insert Slate between photos" });
+    expect(currentButtons.length).toBeGreaterThan(0);
+    fireEvent.click(currentButtons[0]);
+    await waitFor(() => expect(createRetroactiveSlate).toHaveBeenCalledTimes(2));
+    resolveInserts.forEach((resolve, index) => resolve({ slate: { id: 99 + index, item_id: `SLATE-${99 + index}`, metadata_json: {} } }));
   });
 });

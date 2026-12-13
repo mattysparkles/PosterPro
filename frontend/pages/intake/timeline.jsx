@@ -134,7 +134,7 @@ export default function IntakeTimeline() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [savingSlate, setSavingSlate] = useState(false);
-  const [pendingSlateBoundary, setPendingSlateBoundary] = useState("");
+  const [pendingSlateBoundary, setPendingSlateBoundary] = useState([]);
   const [deletingAssetIds, setDeletingAssetIds] = useState([]);
   const [feedback, setFeedback] = useState("");
   const [zoom, setZoom] = useState(DEFAULT_TIMELINE_ZOOM);
@@ -161,6 +161,7 @@ export default function IntakeTimeline() {
   const selectedRef = useRef(null);
   const pendingViewRestoreRef = useRef(null);
   const savingSlateRef = useRef(false);
+  const pendingSlateBoundariesRef = useRef(new Set());
   const timelineRefreshBusyRef = useRef(false);
   const loadMoreBusyRef = useRef(false);
   const timelineWindowOffsetRef = useRef(0);
@@ -367,31 +368,55 @@ export default function IntakeTimeline() {
   };
 
   const insertSlateBetween = async (after, before) => {
-    // State updates are asynchronous; keep an immediate ref guard as well so
-    // rapid repeated clicks cannot enqueue a second mutation before React has
-    // re-rendered the localized pending button.
-    if (savingSlateRef.current || (!after?.photo?.id && !before?.photo?.id)) return;
+    // Guard only the selected boundary. Inserting one Slate must not prevent
+    // the operator from immediately placing another at a different boundary.
+    if (!after?.photo?.id && !before?.photo?.id) return;
     const boundaryKey = `${after?.photo?.id ?? ""}:${before?.photo?.id ?? ""}`;
-    const loadedCount = itemsRef.current.length;
-    savingSlateRef.current = true;
-    setSavingSlate(true);
-    setPendingSlateBoundary(boundaryKey);
+    if (pendingSlateBoundariesRef.current.has(boundaryKey)) return;
+    pendingSlateBoundariesRef.current.add(boundaryKey);
+    setPendingSlateBoundary((current) => current.includes(boundaryKey) ? current : [...current, boundaryKey]);
     setFeedback("");
+    const currentItems = itemsRef.current;
+    const provisionalId = `pending-slate-${globalThis.crypto?.randomUUID?.() || Date.now()}`;
+    const provisional = makeSlateTimelineEntry({
+      id: provisionalId,
+      pending: true,
+      item_id: "New item",
+      metadata_json: {
+        timeline_role: "HEAD",
+        retroactive_boundary: { after_photo_id: after?.photo?.id ?? null, before_photo_id: before?.photo?.id ?? null, effective_boundary_at: new Date().toISOString() },
+      },
+    });
+    const beforeIndex = currentItems.findIndex((entry) => String(entry.photo?.id) === String(before?.photo?.id));
+    const optimisticItems = [...currentItems];
+    optimisticItems.splice(beforeIndex >= 0 ? beforeIndex + 1 : currentItems.length, 0, provisional);
+    itemsRef.current = optimisticItems;
+    setItems(optimisticItems);
+    setCounts((current) => ({ ...current, total: current.total + 1, slate_count: current.slate_count + 1 }));
     try {
-      await createRetroactiveSlate({
+      const result = await createRetroactiveSlate({
         retroactive: true,
         after_photo_id: after?.photo?.id ?? null,
         before_photo_id: before?.photo?.id ?? null,
         boundary_position: "head",
       });
-      await refresh({ loadedCount });
+      const saved = makeSlateTimelineEntry(result?.slate || {});
+      const nextItems = itemsRef.current.map((entry) => String(entry.photo?.id) === provisionalId ? saved : entry);
+      itemsRef.current = nextItems;
+      setItems(nextItems);
       setFeedback("Slate inserted. The next item group is ready for capture and drafting.");
+      // Refresh for canonical timestamps/group labels in the background. Do
+      // not hold up the next click on a large timeline read.
+      void refresh({ loadedCount: currentItems.length }).catch(() => {});
     } catch (error) {
+      const nextItems = itemsRef.current.filter((entry) => String(entry.photo?.id) !== provisionalId);
+      itemsRef.current = nextItems;
+      setItems(nextItems);
+      setCounts((current) => ({ ...current, total: Math.max(0, current.total - 1), slate_count: Math.max(0, current.slate_count - 1) }));
       setFeedback(error?.message || "Could not insert Slate at this boundary.");
     } finally {
-      savingSlateRef.current = false;
-      setSavingSlate(false);
-      setPendingSlateBoundary("");
+      pendingSlateBoundariesRef.current.delete(boundaryKey);
+      setPendingSlateBoundary((current) => current.filter((value) => value !== boundaryKey));
     }
   };
 
@@ -448,14 +473,14 @@ export default function IntakeTimeline() {
     // Creation is durable at this point. A refresh is only a view update and
     // must never turn a committed Slate into a reported failure or remove it
     // from the local timeline when the network briefly drops afterward.
+    const savedSlate = makeSlateTimelineEntry(createdSlate?.slate || {});
+    const savedItems = itemsRef.current.map((entry) => String(entry.photo?.id) === provisionalId ? savedSlate : entry);
+    itemsRef.current = savedItems;
+    setItems(savedItems);
     setSlateBoundary(null);
     if (addingAtNewestEdge && scrollRef.current) scrollRef.current.scrollLeft = 0;
     setFeedback(`Slate ${createdSlate?.slate?.item_id || ""} added with item, box, location, and drafting facts.`);
-    try {
-      await refresh({ loadedCount: Math.max(INITIAL_PAGE_SIZE, currentItems.length) });
-    } catch (refreshError) {
-      setFeedback(`Slate ${createdSlate?.slate?.item_id || ""} was saved. Timeline refresh is pending: ${refreshError?.message || "retry shortly"}`);
-    }
+    void refresh({ loadedCount: Math.max(INITIAL_PAGE_SIZE, currentItems.length) }).catch(() => {});
   };
 
   const syncLatestPhotos = async () => {
@@ -796,8 +821,8 @@ export default function IntakeTimeline() {
         </div>
         {hasNext && nextEntry && <div className="flex shrink-0 self-center flex-col items-center gap-2 px-1">
           {(() => {
-            const boundaryKey = `${nextEntry?.photo?.id ?? ""}:${entry?.photo?.id ?? ""}`;
-            const pending = pendingSlateBoundary === boundaryKey;
+    const boundaryKey = `${nextEntry?.photo?.id ?? ""}:${entry?.photo?.id ?? ""}`;
+            const pending = pendingSlateBoundary.includes(boundaryKey);
             return <Button type="button" variant="tertiary" size="sm" aria-label="Insert Slate between photos" title="Insert Slate between photos" disabled={pending} onClick={() => void insertSlateBetween(nextEntry, entry)} className="relative z-50 pointer-events-auto cursor-pointer rounded-full border border-dashed border-blue-300 !bg-blue-50 px-2 py-1 text-xs text-blue-800 opacity-100">{pending ? "Inserting…" : "+ Slate"}</Button>;
           })()}
           <Button type="button" variant="tertiary" size="sm" aria-label="Insert Photo between photos" title="Insert Photo between photos" disabled={busy} onClick={() => openPhotoInserter(entry, nextEntry)} className="rounded-full border border-dashed border-emerald-300 !bg-emerald-50 px-2 py-1 text-xs text-emerald-800 opacity-100">+ Photo</Button>

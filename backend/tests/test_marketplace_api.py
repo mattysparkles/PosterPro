@@ -26,6 +26,7 @@ from app.models.enums import MarketplaceListingStatus
 from app.api import routes as listings_routes
 from app.api import marketplaces as marketplaces_api
 from app.api import sales as sales_api
+from app.api import intake as intake_api
 from app.api.sales import _ebay_fulfillment_counts
 from app.services.listing_specificity import classify_listing_reviewability, is_bare_identifier_title, is_caption_like_title
 from app.workers import tasks
@@ -647,7 +648,9 @@ async def test_timeline_jump_returns_bounded_window_around_group_and_photo(async
 
 
 @pytest.mark.anyio
-async def test_retroactive_slate_one_sided_boundaries_follow_newest_first_view(async_client):
+async def test_retroactive_slate_one_sided_boundaries_follow_newest_first_view(async_client, monkeypatch):
+    monkeypatch.setattr(intake_api.service, "rebuild_batches_for_user", lambda *_args, **_kwargs: pytest.fail("timeline request must not rebuild the full archive"))
+    monkeypatch.setattr(intake_api.reconcile_retroactive_intake_boundaries_task, "apply_async", lambda **_kwargs: None)
     register = await async_client.post("/auth/register", json={"full_name": "Timeline Edge Owner", "email": f"timeline-edge-{uuid4()}@example.com", "password": "supersecret123"})
     assert register.status_code == 201
     user_id = register.json()["user"]["id"]
@@ -674,6 +677,7 @@ async def test_retroactive_slate_one_sided_boundaries_follow_newest_first_view(a
     assert ids_in_view[1] == ids[-1]
     assert ids_in_view[-2:] == [ids[0], "EDGE-TAIL"]
     assert ids_in_view.index(ids[2]) < ids_in_view.index("EDGE-AFTER-ONLY") < ids_in_view.index(ids[1])
+    assert all(row.get("regroup_preview", {}).get("status") in {"queued", "pending_reconciliation"} for row in [head.json(), tail.json(), after_only.json()])
 
 
 @pytest.mark.anyio

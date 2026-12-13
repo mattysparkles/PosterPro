@@ -5,7 +5,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Body, UploadFile, File, Form
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Body, UploadFile, File, Form
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -50,7 +50,7 @@ from app.services.google_photos_oauth import (
     parse_oauth_state,
     save_google_photos_connection,
 )
-from app.workers.tasks import drain_intake_provider_media_task
+from app.workers.tasks import drain_intake_provider_media_task, reconcile_retroactive_intake_boundaries_task
 
 router = APIRouter(prefix="/intake", tags=["intake"])
 service = IntakeSlateService()
@@ -878,6 +878,7 @@ def create_intake_slate(
 @router.post("/slates/retroactive")
 def create_retroactive_intake_slate(
     payload: IntakeSlateCreateRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -989,17 +990,15 @@ def create_retroactive_intake_slate(
         metadata["modern_slate"] = True
         slate.metadata_json = metadata
         db.commit(); db.refresh(slate)
-        # A timeline Slate is an authoritative item boundary, not merely a
-        # visual marker.  Rebuild the affected user's capture batches before
-        # acknowledging the request so the next timeline read and listing
-        # draft pipeline see the new grouping immediately.
-        try:
-            service.rebuild_batches_for_user(db, user_id=current_user.id)
-            db.commit()
-            db.refresh(slate)
-        except Exception as exc:
-            db.rollback()
-            raise HTTPException(status_code=500, detail=f"Slate saved but regrouping failed: {str(exc)[:240]}") from exc
+        # Persist the boundary first, then let the existing durable intake
+        # reconciliation worker regroup photos and hand off drafts. A full
+        # archive scan here made every timeline insertion wait on thousands
+        # of unrelated photos. The boundary is immediately visible from the
+        # persisted Slate record; the worker is idempotent and Beat retries
+        # pending boundaries if the broker is temporarily unavailable.
+        background_tasks.add_task(
+            _queue_retroactive_intake_reconciliation, current_user.id
+        )
         # The regroup preview only needs to inspect the group crossing this
         # exact boundary. Loading every intake photo for the account here made
         # a simple Slate insert scale with the entire photo archive (often
@@ -1030,9 +1029,23 @@ def create_retroactive_intake_slate(
                    "affected_drafts": [current_batch] if current_batch else [],
                    "manual_conflicts": [],
                    "draft_invalidation_reason": "PHOTO_GROUP_CHANGED_BY_RETROACTIVE_SLATE" if current_batch else None}
+        preview["status"] = "queued" if current_batch else "pending_reconciliation"
+        preview["reconciliation"] = "Background photo grouping is pending"
         return {"slate": _serialize_slate(slate), "qr_payload": qr_payload, "regroup_preview": preview}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _queue_retroactive_intake_reconciliation(user_id: int) -> None:
+    """Best-effort fast dispatch; the persisted boundary is the durable queue."""
+    try:
+        reconcile_retroactive_intake_boundaries_task.apply_async(
+            args=[user_id], countdown=1
+        )
+    except Exception:
+        # The once-per-minute Beat reconciliation picks up this committed
+        # boundary. A broker outage must not turn a saved Slate into a failure.
+        return
 
 @router.post("/timeline/regroup/apply")
 def apply_retroactive_regroup(payload: dict, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
