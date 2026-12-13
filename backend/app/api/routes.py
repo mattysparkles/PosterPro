@@ -70,7 +70,6 @@ from app.models.models import (
     User,
     VineImportItem,
 )
-from app.services.ebay import EbayService
 from app.services.ebay_service import revise_ebay_listing, get_category_tree
 from app.services.category_rules import is_source_noise_category, resolve_taxonomy_leaf
 from app.services.embedding import fake_clip_embedding
@@ -5020,7 +5019,6 @@ def generate_listing(
     ensure_user_owns_resource(current_user, listing.user_id)
 
     ai = ListingAIService()
-    ebay = EbayService()
 
     generated = ai.generate(
         {
@@ -5038,12 +5036,9 @@ def generate_listing(
         user_id=current_user.id,
         listing_id=listing.id,
     )
-    price_data = ebay.enrich_price(generated["title"], payload.barcode)
     pricing_analysis = PricingIntelligenceService().recommend_price(
         db,
         listing_id,
-        external_comparables=price_data.get("comparables") or [],
-        estimated_value_override=generated.get("estimated_value"),
     )
 
     marketplace_data = dict(listing.marketplace_data or {})
@@ -5108,8 +5103,15 @@ def generate_listing(
     if not is_human_owned_field(source_metadata, "tags"):
         listing.tags = generated["tags"]
     listing.estimated_value = generated.get("estimated_value") or listing.estimated_value
-    listing.suggested_price = pricing_analysis["recommended_price"]
-    listing.listing_price = pricing_analysis["recommended_price"]
+    if payload.barcode:
+        specifics = dict(listing.item_specifics or {})
+        specifics.setdefault("UPC", str(payload.barcode).strip())
+        listing.item_specifics = specifics
+        source_metadata["identifier_provenance"] = {
+            **(source_metadata.get("identifier_provenance") or {}),
+            "UPC": "operator_barcode_scan",
+        }
+    # Keep AI valuation/research separate from the operator-selected price.
     listing.marketplace_data = marketplace_data
     listing.source_metadata = source_metadata
     # Generation is a submission for operator review, never an approval.

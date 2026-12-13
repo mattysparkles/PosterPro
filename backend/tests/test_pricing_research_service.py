@@ -76,7 +76,7 @@ def test_high_confidence_sold_evidence_flags_severe_underpricing_but_weak_eviden
     db_session.add(listing)
     db_session.commit()
     comps = [
-        {"title": "Pokemon Base Set Ninetales Holo Card 1999", "price": amount, "comp_type": "sold", "condition": "Used", "source_marketplace": "ebay", "matched_identifiers": {"upc": "012345678901"}}
+        {"title": "Pokemon Base Set Ninetales Holo Card 1999", "price": amount, "comp_type": "sold", "sold_evidence_verified": True, "sold_status": "completed_sold", "condition": "Used", "source_marketplace": "ebay", "matched_identifiers": {"upc": "012345678901"}}
         for amount in (98, 100, 110)
     ]
     result = PricingResearchService().build_research(db_session, listing, external_comparables=comps)
@@ -195,6 +195,64 @@ def test_weak_no_comp_fallback_and_manual_override_preserved(db_session):
     assert result["warning"]
     assert result["current_price"] == 37.5
     assert result["manual_override_reason"] == "operator knows local demand"
+
+
+def test_empty_evidence_returns_no_numeric_market_price_or_default(db_session):
+    _, listing = _seed_listing(db_session, title="Unidentified household object")
+    listing.estimated_value = 24.0
+    db_session.commit()
+    result = PricingResearchService().build_research(db_session, listing)
+    assert result["recommended_price"] is None
+    assert result["quick_sale_price"] is None
+    assert result["stretch_price"] is None
+    assert result["unverified_estimate"]["amount"] == 24.0
+    assert result["unverified_estimate"]["basis"] == "AI estimate only"
+    assert result["unverified_estimate"]["not_a_recommendation"] is True
+    assert result["recommendation_eligible"] is False
+
+
+def test_vine_estimated_tax_value_is_not_retail_evidence(db_session):
+    _, listing = _seed_listing(db_session, title="Unknown imported item")
+    listing.source_metadata = {"estimated_tax_value": 49.99}
+    db_session.commit()
+    result = PricingResearchService().build_research(db_session, listing)
+    assert result["provider_summary"]["source_price"] == 0
+    assert result["recommended_price"] is None
+
+
+def test_known_upc_mismatch_rejects_keyword_similar_comparable(db_session):
+    _, listing = _seed_listing(db_session, title="Acme Model Q storage drive")
+    listing.item_specifics = {"Brand": "Acme", "Model": "Q", "UPC": "111111111111"}
+    result = PricingResearchService().build_research(db_session, listing, external_comparables=[
+        {"title": "Acme Model Q storage drive", "price": 90, "comp_type": "sold", "sold_evidence_verified": True, "condition": "Used", "matched_identifiers": {"upc": "222222222222"}},
+    ])
+    assert result["sold_comp_count_used"] == 0
+    assert result["recommended_price"] is None
+    assert "upc_mismatch" in result["excluded_comps"][0]["mismatch_flags"]
+
+
+def test_external_sold_label_without_verified_transaction_is_not_a_sold_comp(db_session):
+    _, listing = _seed_listing(db_session, title="Keurig K-Classic Brewer")
+    result = PricingResearchService().build_research(db_session, listing, external_comparables=[
+        {"title": "Keurig K-Classic Brewer", "price": 48, "comp_type": "sold", "condition": "Used"},
+    ])
+    assert result["sold_comp_count_used"] == 0
+    assert result["recommended_price"] is None
+    assert result["excluded_comps"][0]["comp_type"] == "unverified_sold_claim"
+
+
+def test_existing_operator_price_is_not_replaced_by_research_result(db_session):
+    _, listing = _seed_listing(db_session, title="Keurig K-Classic", listing_price=31.50)
+    listing.marketplace_data = {"pricing_manual_comps": [
+        {"title": "Keurig K-Classic brewer", "price": 55, "condition": "Used"},
+        {"title": "Keurig K-Classic brewer with accessories", "price": 60, "condition": "Used"},
+    ]}
+    db_session.commit()
+    result = PricingIntelligenceService().recommend_price(db_session, listing.id)
+    db_session.refresh(listing)
+    assert result["recommendation_eligible"] is True
+    assert listing.listing_price == 31.50
+    assert listing.suggested_price is None
 
 
 def test_manual_comp_entry_influences_pricing(db_session):

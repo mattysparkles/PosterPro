@@ -2327,6 +2327,16 @@ def test_vine_category_and_pricing_policy_uses_product_facts_without_etv():
     assert pricing["price_source"] == "amazon_current_price"
 
 
+def test_vine_etv_is_reference_only_and_never_becomes_selling_price():
+    item = VineImportItem(product_name="Unmatched product", estimated_tax_value=24.99)
+    pricing = VineImportService()._pricing_from_amazon(item, amazon_facts={})
+    assert pricing["listing_price"] is None
+    assert pricing["quick_sale_price"] is None
+    assert pricing["vine_etv_reference"] == 24.99
+    assert pricing["provenance"] == "unknown"
+    assert pricing["needs_price_research"] is True
+
+
 def test_vine_category_resolver_rejects_amazon_policy_breadcrumbs():
     service = VineImportService()
     toilet = VineImportItem(product_name="Portable Toilet for Adults 6.6 Gal Camping RV Toilet", category="Amazon > FG 1910 > FREE 30-day refund/replacement")

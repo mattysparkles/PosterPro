@@ -36,6 +36,26 @@ def test_timeline_research_worker_is_bounded_and_never_changes_price_or_readines
     assert {row.id: (row.listing_price, row.status, row.needs_review) for row in listings} == before
 
 
+def test_machine_pricing_research_does_not_apply_recommendation_to_listing_price(monkeypatch, db_session):
+    from app.services.listing_processing import ListingProcessingService
+    from app.services.pricing_intelligence_service import PricingIntelligenceService
+
+    user = User(email="machine-price-preservation@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(user_id=user.id, status=ListingStatus.draft, title="Researched item", listing_price=19.99, suggested_price=19.99)
+    db_session.add(listing)
+    db_session.commit()
+    monkeypatch.setattr(PricingIntelligenceService, "recommend_price", lambda *_args, **_kwargs: {
+        "provenance": "sold_comps", "recommendation_eligible": True, "recommended_price": 45.0,
+    })
+    result = ListingProcessingService()._ensure_machine_pricing(db_session, listing=listing)
+    db_session.refresh(listing)
+    assert result["recommended_price"] == 45.0
+    assert listing.listing_price == 19.99
+    assert listing.suggested_price == 19.99
+
+
 def test_timeline_research_worker_respects_identity_and_provider_retry_cadence(monkeypatch, db_session):
     from datetime import UTC, datetime, timedelta
     from app.workers import tasks
@@ -93,7 +113,7 @@ def test_no_comparable_evidence_is_not_publication_price_evidence(db_session):
     db_session.commit()
 
     research = PricingResearchService().build_research(db_session, listing, external_comparables=[])
-    assert research["provenance"] == "fallback_estimate"
+    assert research["provenance"] == "unknown"
     assert research["recommendation_eligible"] is False
     assert "not a publication-ready recommendation" in " ".join(validate_marketplace_readiness(listing=listing, marketplace="ebay", pricing_analysis=research))
 
@@ -115,10 +135,12 @@ def test_category_model_estimate_is_not_a_publication_ready_recommendation(db_se
 
     research = PricingResearchService().build_research(db_session, listing, external_comparables=[])
 
-    assert research["provenance"] == "category_model_estimate"
+    assert research["provenance"] == "ai_estimate"
     assert research["recommended_price"] is None
     assert research["quick_sale_price"] is None
-    assert research["unverified_estimate"]["amount"] > 0
+    assert research["unverified_estimate"]["amount"] == 21.99
+    assert research["unverified_estimate"]["basis"] == "AI estimate only"
+    assert research["unverified_estimate"]["not_a_recommendation"] is True
     assert research["unverified_estimate"]["not_a_recommendation"] is True
     assert research["recommendation_eligible"] is False
     assert "not a publication-ready recommendation" in research["publication_price_blocker"]
@@ -211,7 +233,7 @@ async def test_refresh_pricing_persists_real_active_asking_evidence_and_sold_com
     result = await intelligence.refresh_pricing_recommendation(listing.id, db_session, user)
 
     assert result["provenance"] == "active_comps"
-    assert result["recommendation_eligible"] is True
+    assert result["recommendation_eligible"] is False
     assert result["sold_comp_count_used"] == 0
     assert result["external_sold_comparable_count"] == 0
     assert result["external_active_asking_count"] == 1

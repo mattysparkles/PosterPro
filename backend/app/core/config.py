@@ -74,10 +74,9 @@ class Settings(BaseSettings):
     # Hard firewall: automatic work may never fall through to a positive paid
     # API balance unless the operator explicitly opts in.
     paid_openai_spend_allowed: bool = False
-    # This installation's platform project participates in the shared-traffic
-    # complimentary-token offer.  BYO keys remain ineligible unless explicitly
-    # granted by tenant policy.
-    openai_complimentary_traffic_eligible: bool = True
+    # Provider-account eligibility is not visible from runtime credentials.
+    # Fail closed until an operator verifies eligibility and configures it.
+    openai_complimentary_traffic_eligible: bool = False
     ai_mini_daily_entitlement: int = 2_500_000
     ai_mini_daily_safe_ceiling: int = 2_350_000
     ai_large_daily_entitlement: int = 250_000

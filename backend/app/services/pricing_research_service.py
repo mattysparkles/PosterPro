@@ -84,9 +84,9 @@ def _source_price_comp(listing: Listing) -> dict | None:
     # ``estimated_value`` is often an earlier machine inference. It is useful
     # as a model/category estimate below, but it is not source-retail proof.
     # Keep SOURCE_MSRP reserved for a durable imported retail/source field.
+    # Vine ETV and machine estimates are not transaction or retail evidence.
     price = (
-        _safe_float(source.get("estimated_tax_value"))
-        or _safe_float(source.get("source_price"))
+        _safe_float(source.get("source_price"))
         or _safe_float(source.get("msrp"))
         or _safe_float(source.get("retail_price"))
     )
@@ -112,30 +112,9 @@ def _source_price_comp(listing: Listing) -> dict | None:
     }
 
 
-def _category_fallback_baseline(listing: Listing) -> tuple[float, str]:
-    """Return a conservative, explainable ask when no comp evidence exists.
-
-    This is deliberately not labelled research. It prevents a historic draft
-    value (notably the old recovery $19.99 default) from becoming its own
-    evidence on every subsequent pass while still giving ordinary inventory a
-    usable, reviewable starting point.
-    """
-    text = " ".join(
-        str(value or "")
-        for value in (listing.title, listing.description, listing.category_suggestion, (listing.item_specifics or {}).get("Type"))
-    ).lower()
-    rules: tuple[tuple[tuple[str, ...], float, str], ...] = (
-        (("windshield wiper", "wiper blade"), 18.99, "automotive wiper-blade category estimate"),
-        (("serpentine belt", "drive belt", "v-belt"), 21.99, "automotive belt category estimate"),
-        (("handbag", "purse", "crossbody", "satchel", "tote bag", "clutch bag"), 29.99, "fashion handbag category estimate"),
-        (("cake pan", "baking pan", "bakeware", "bundt", "loaf pan", "muffin pan", "pie pan", "springform"), 16.99, "bakeware category estimate"),
-        (("auto part", "automotive", "car part"), 24.99, "automotive-parts category estimate"),
-        (("household", "home & garden", "kitchen"), 17.99, "household-goods category estimate"),
-    )
-    for keywords, price, basis in rules:
-        if any(keyword in text for keyword in keywords):
-            return price, basis
-    return 24.99, "general merchandise conservative fallback"
+def _category_fallback_baseline(listing: Listing) -> tuple[None, str]:
+    """No numeric fallback is defensible without item-specific evidence."""
+    return None, "insufficient item-specific price evidence"
 
 
 def _manual_comps(listing: Listing) -> list[dict]:
@@ -259,10 +238,14 @@ def _external_comps(external: list[dict] | None) -> list[dict]:
             continue
         shipping = _safe_float(row.get("shipping_price"))
         comp_type = str(row.get("comp_type") or row.get("state") or "active").strip().lower()
+        sold_evidence_verified = bool(row.get("sold_evidence_verified"))
+        if comp_type in {"sold", "completed"} and not sold_evidence_verified:
+            # A caller's label alone is not proof of a completed transaction.
+            comp_type = "unverified_sold_claim"
         rows.append(
             {
                 "source_marketplace": str(row.get("source_marketplace") or "ebay").strip() or "ebay",
-                "comp_type": comp_type if comp_type in {"active", "sold", "completed", "manual", "source_price"} else "active",
+                "comp_type": comp_type if comp_type in {"active", "sold", "completed", "manual", "source_price", "unverified_sold_claim"} else "unverified",
                 "title": str(row.get("title") or "Comparable").strip(),
                 "price": price,
                 "shipping_price": shipping,
@@ -283,6 +266,7 @@ def _external_comps(external: list[dict] | None) -> list[dict]:
                 "research_date": row.get("research_date"),
                 "match_rationale": str(row.get("match_rationale") or "").strip() or None,
                 "sold_status": str(row.get("sold_status") or comp_type).strip() or comp_type,
+                "sold_evidence_verified": sold_evidence_verified,
             }
         )
     return rows
@@ -337,19 +321,20 @@ class PricingResearchService:
         # evidence. Legacy recovery drafts used a blanket $19.99 value, and
         # treating it as a baseline made that placeholder look researched.
         existing_is_priced = bool(existing_analysis.get("provenance") or existing_analysis.get("pricing_source"))
-        baseline = estimated_value_override or listing.estimated_value
-        if not baseline and (existing_is_priced or not ignore_unproven_listing_price):
-            baseline = listing.listing_price or listing.suggested_price
-        baseline = baseline or fallback_baseline
-        median_price = self._median(anchor_prices) if anchor_prices else float(baseline)
-        condition_adjustment = self._condition_adjustment(listing)
-        adjusted = max(4.99, median_price * condition_adjustment)
+        # AI estimates are diagnostic metadata only; they never anchor market pricing.
+        median_price = self._median(anchor_prices) if anchor_prices else None
+        condition_adjustment = 1.0
+        adjusted = median_price
         shipping_profile = listing.shipping_profile if isinstance(listing.shipping_profile, dict) else {}
         shipping_note = self._shipping_note(shipping_profile)
-        list_price = round(adjusted, 2)
-        quick_sale = round(max(4.99, adjusted * 0.88), 2)
-        floor_price = round(max(4.99, adjusted * 0.74), 2)
-        stretch_price = round(max(list_price, adjusted * 1.12), 2)
+        list_price = round(adjusted, 2) if adjusted is not None else None
+        quick_sale = floor_price = stretch_price = None
+        if sold_prices:
+            # Strategy values follow observed sold distribution, not universal discounts.
+            ordered_sold = sorted(sold_prices)
+            quick_sale = round(ordered_sold[max(0, int((len(ordered_sold) - 1) * 0.25))], 2)
+            floor_price = quick_sale
+            stretch_price = round(ordered_sold[min(len(ordered_sold) - 1, int((len(ordered_sold) - 1) * 0.75))], 2)
 
         confidence = self._confidence(included, sold_count=len(sold), active_count=len(active), weak_pricing=weak_pricing)
         warning = None
@@ -376,18 +361,13 @@ class PricingResearchService:
         elif active:
             pricing_provenance = "active_comps"
         elif source_prices:
-            pricing_provenance = "source_msrp"
-        elif estimated_value_override or listing.estimated_value:
-            pricing_provenance = "category_model_estimate"
+            pricing_provenance = "retail_reference"
         else:
-            pricing_provenance = "fallback_estimate"
-        research_supported = pricing_provenance in {
-            "sold_comps", "active_comps", "source_msrp", "operator", "operator_comparables",
-        }
+            pricing_provenance = "ai_estimate" if listing.estimated_value or estimated_value_override else "legacy_unverified" if listing.listing_price or listing.suggested_price else "unknown"
+        research_supported = pricing_provenance in {"sold_comps", "operator", "operator_comparables"}
         generated_at = datetime.utcnow().isoformat()
         stale_after = (datetime.utcnow() + timedelta(days=STALE_PRICING_DAYS)).isoformat()
-        current_price = (listing.listing_price or listing.suggested_price) if (existing_is_priced or not ignore_unproven_listing_price) else list_price
-        current_price = current_price or list_price
+        current_price = listing.listing_price or listing.suggested_price or _safe_float(existing_analysis.get("current_price"))
         if preserve_manual_override and manual_override_price:
             current_price = manual_override_price
 
@@ -396,7 +376,7 @@ class PricingResearchService:
         risk_level = "NONE"
         price_gap_percent = None
         evidence_signature = None
-        if sold_median and len(sold) >= 3 and confidence >= 0.70 and sold_confidence >= 0.60:
+        if current_price is not None and sold_median and len(sold) >= 3 and confidence >= 0.70 and sold_confidence >= 0.60:
             price_gap_percent = round(max(0.0, 1.0 - float(current_price) / sold_median) * 100, 1)
             if float(current_price) <= sold_median * 0.40:
                 risk_level = "SEVERE"
@@ -413,7 +393,7 @@ class PricingResearchService:
         underpricing_risk = {
             "level": risk_level,
             "acknowledged": acknowledged,
-            "current_price": round(float(current_price), 2),
+            "current_price": round(float(current_price), 2) if current_price is not None else None,
             "sold_median": round(sold_median, 2) if sold_median else None,
             "percent_below_sold_median": price_gap_percent,
             "sold_comparable_count": len(sold),
@@ -434,7 +414,7 @@ class PricingResearchService:
 
         return {
             "listing_id": listing.id,
-            "current_price": round(float(current_price), 2),
+            "current_price": round(float(current_price), 2) if current_price is not None else None,
             # Category/model fallbacks are useful diagnostics, but must not be
             # serialized into recommendation fields consumed by draft builders
             # and dashboard surfaces. Keep the amount explicitly unverified.
@@ -442,11 +422,11 @@ class PricingResearchService:
             "quick_sale_price": quick_sale if research_supported else None,
             "floor_price": floor_price if research_supported else None,
             "stretch_price": stretch_price if research_supported else None,
-            "unverified_estimate": None if research_supported else {
-                "amount": list_price,
-                "basis": fallback_basis,
+            "unverified_estimate": None if research_supported else ({
+                "amount": _safe_float(estimated_value_override or listing.estimated_value) or list_price,
+                "basis": "AI estimate only" if (estimated_value_override or listing.estimated_value) else "active asking prices only" if active_prices else "retail reference only" if source_prices else "operator-provided comparison only" if manual_prices else fallback_basis,
                 "not_a_recommendation": True,
-            },
+            } if ((estimated_value_override or listing.estimated_value) or list_price is not None) else None),
             "price_confidence": confidence,
             "confidence": confidence,
             "provenance": pricing_provenance,
@@ -465,7 +445,7 @@ class PricingResearchService:
             "comp_count_used": len(included),
             "sold_comp_count_used": len(sold),
             "active_comp_count_used": len(active),
-            "condition_adjustment_explanation": f"Condition multiplier {condition_adjustment:.2f} applied for {_condition_bucket(listing)} state.",
+            "condition_adjustment_explanation": f"Comparables were filtered by condition; no universal condition multiplier applied ({_condition_bucket(listing)}).",
             "shipping_price_interaction_note": shipping_note,
             "warning": warning,
             "underpricing_risk": underpricing_risk,
@@ -499,6 +479,29 @@ class PricingResearchService:
         score = 0.18
         reasons: list[str] = []
         mismatch_flags: list[str] = []
+        if comp.get("comp_type") == "unverified_sold_claim":
+            return {
+                **comp, "relevance_score": 0.0, "confidence": 0.0,
+                "include": False, "included": False, "excluded": True,
+                "reason_included": None, "reason_excluded": "completed-sale claim lacks verified transaction evidence",
+                "mismatch_flags": ["unverified_sold_claim"],
+            }
+        # Known conflicting product identifiers are decisive. Keyword overlap
+        # must never rescue a different UPC/ASIN/model/MPN.
+        for key in ("upc", "asin", "model", "mpn"):
+            left = str(identifiers.get(key) or "").strip().lower()
+            right = str(comp_identifiers.get(key) or "").strip().lower()
+            if left and right and left != right:
+                mismatch_flags.append(f"{key}_mismatch")
+        if mismatch_flags:
+            score = 0.0
+            include = False
+            return {
+                **comp, "relevance_score": score, "confidence": score,
+                "include": include, "included": include, "excluded": True,
+                "reason_included": None, "reason_excluded": ", ".join(mismatch_flags),
+                "mismatch_flags": mismatch_flags,
+            }
         if comp.get("manual"):
             score += 0.28
             reasons.append("Manual operator comp")
@@ -524,9 +527,15 @@ class PricingResearchService:
 
         listing_condition = _condition_bucket(listing)
         comp_condition = str(comp.get("condition") or "").lower()
-        if listing_condition and comp_condition and listing_condition.split("_")[0] in comp_condition:
-            score += 0.1
-            reasons.append("Condition aligned")
+        if listing_condition and comp_condition:
+            listing_new = "new" in listing_condition
+            comp_new = "new" in comp_condition
+            if listing_new != comp_new:
+                score -= 0.22
+                mismatch_flags.append("condition_mismatch")
+            else:
+                score += 0.1
+                reasons.append("Condition aligned")
         if "parts" in comp_condition and "parts" not in listing_condition:
             score -= 0.3
             mismatch_flags.append("parts_only_mismatch")
@@ -629,7 +638,7 @@ class PricingResearchService:
             f"{len(included)} comps considered",
             f"{len(sold)} sold/completed",
             f"{len(active)} active",
-            f"condition multiplier {condition_adjustment:.2f}",
+            "condition-specific matching applied without a universal multiplier",
             shipping_note,
         ]
         if warning:

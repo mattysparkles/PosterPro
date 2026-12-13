@@ -4386,9 +4386,9 @@ class IntakeSlateService:
         # Keep evidence-backed existing values, otherwise let the pricing
         # service provide the first customer-facing price below.
         generated_value = self._safe_float(generated.get("estimated_value"), None)
-        if generated_value is not None:
-            listing.suggested_price = generated_value
-        elif listing.suggested_price is not None and float(listing.suggested_price) <= 0:
+        # Preserve an AI estimate only as estimate metadata; never seed a
+        # selling-price field from generated text or visual inference.
+        if listing.suggested_price is not None and float(listing.suggested_price) <= 0:
             listing.suggested_price = None
         if listing.listing_price is not None and float(listing.listing_price) <= 0:
             listing.listing_price = None
@@ -4465,16 +4465,6 @@ class IntakeSlateService:
             external_comparables=price_data.get("comparables") or [],
             estimated_value_override=generated.get("estimated_value"),
         )
-        recommended_price = self._safe_float(
-            pricing_analysis.get("recommended_price"),
-            self._safe_float(listing.suggested_price, None),
-        )
-        if recommended_price is not None and pricing_analysis.get("recommendation_eligible", True):
-            listing.suggested_price = recommended_price
-            if not human_owned("listing_price"):
-                listing.listing_price = float(recommended_price)
-            if not human_owned("buy_it_now_price"):
-                listing.buy_it_now_price = float(recommended_price)
         listing.marketplace_data = normalize_marketplace_data(
             {
                 **(listing.marketplace_data or {}),

@@ -850,8 +850,8 @@ class VineImportService:
                 # inventory. Keep it in source_metadata; acquisition cost is
                 # intentionally unknown unless the operator records one.
                 purchase_cost=None,
-                suggested_price=(_vine_imported_listing_price(item) or {}).get("amount") or item.estimated_tax_value,
-                listing_price=(_vine_imported_listing_price(item) or {}).get("amount") or item.estimated_tax_value,
+                suggested_price=(_vine_imported_listing_price(item) or {}).get("amount"),
+                listing_price=(_vine_imported_listing_price(item) or {}).get("amount"),
                 shipping_profile=self._build_estimated_shipping_profile(item, title=item.product_name),
                 custom_labels=self._build_labels(item, has_photos=bool(cached_urls)),
                 needs_review=True,
@@ -1087,7 +1087,7 @@ class VineImportService:
                 pricing = {
                     **pricing,
                     "listing_price": existing_listing_price,
-                    "quick_sale_price": round(existing_listing_price * 0.85, 2),
+                    "quick_sale_price": None,
                     "price_source": existing_pricing.get("price_source") or "durable_prior_listing_price",
                     "provenance": existing_provenance or "durable_prior_listing_price_unverified",
                     "needs_price_research": False,
@@ -2485,9 +2485,9 @@ class VineImportService:
             selected_price_source = "durable_prior_listing_price"
             selected_price_provenance = "durable_prior_listing_price_unverified"
         else:
-            price = etv_price
-            selected_price_source = "vine_estimated_tax_value_fallback"
-            selected_price_provenance = "vine_etv_fallback"
+            price = None
+            selected_price_source = "needs_price_research"
+            selected_price_provenance = "unknown"
         if price is not None and not operator_price:
             listing.listing_price = price
             listing.buy_it_now_price = price
@@ -2875,7 +2875,7 @@ class VineImportService:
         if codes & {"DESCRIPTION_MISSING", "DESCRIPTION_INADEQUATE", "DESCRIPTION_SOURCE_NOISE", "DESCRIPTION_SOURCE_COPY_TOO_SIMILAR", "DESCRIPTION_FACT_COVERAGE_LOW"}:
             listing.description = self._rewrite_amazon_description(item, amazon_facts=facts)
         if "PRICE_MISSING" in codes:
-            price = _positive_price(facts.get("current_price")) or _positive_price(item.estimated_tax_value)
+            price = _positive_price(facts.get("current_price"))
             if price:
                 listing.listing_price = listing.buy_it_now_price = listing.suggested_price = price
         if "QUANTITY_INVALID" in codes:
@@ -3669,19 +3669,19 @@ class VineImportService:
         etv = _positive_price(item.estimated_tax_value)
         imported_price = _vine_imported_listing_price(item)
         imported_etv = _vine_imported_etv(item)
-        # A live Amazon price is the best customer-facing market evidence.  ETV
-        # is only a fallback when the page price is unavailable; it must never
-        # override a lower, current Amazon price.
-        listing_price = current_price if current_price is not None else imported_price["amount"] if imported_price else etv
+        # ETV is a tax-reporting reference, not a selling price. Leave the
+        # price blank when no verified offer or explicit listing price exists.
+        listing_price = current_price if current_price is not None else imported_price["amount"] if imported_price else None
         return {
             "listing_price": listing_price,
-            "quick_sale_price": round(listing_price * 0.85, 2) if listing_price else None,
+            "quick_sale_price": None,
             "reference_market_price": current_price,
-            "price_source": "amazon_current_price" if current_price is not None else imported_price["source_field"] if imported_price else "vine_estimated_tax_value_fallback" if etv is not None else "needs_price_research",
-            "provenance": "asin_matched_amazon_offer" if current_price is not None else "vine_import_listing_price" if imported_price else "vine_etv_fallback" if etv is not None else "needs_price_research",
+            "price_source": "amazon_current_price" if current_price is not None else imported_price["source_field"] if imported_price else "needs_price_research",
+            "provenance": "asin_matched_amazon_offer" if current_price is not None else "vine_import_listing_price" if imported_price else "unknown",
             "amazon_current_price": current_price,
             "vine_imported_listing_price": imported_price,
             "vine_imported_etv": imported_etv,
+            "vine_etv_reference": etv,
             "needs_price_research": listing_price is None,
         }
 

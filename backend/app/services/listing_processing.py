@@ -1914,20 +1914,8 @@ class ListingProcessingService:
             listing.id or 0,
             ignore_unproven_listing_price=True,
         )
-        manual_price = marketplace_data.get("manual_price_override")
-        if not manual_price:
-            recommended = result.get("recommended_price")
-            try:
-                recommended_price = round(float(recommended), 2)
-            except (TypeError, ValueError):
-                recommended_price = None
-            if recommended_price and recommended_price > 0:
-                listing.listing_price = recommended_price
-                listing.suggested_price = recommended_price
-                listing.buy_it_now_price = recommended_price
-                db.add(listing)
-                db.commit()
-                db.refresh(listing)
+        # Research is persisted separately. Only an operator action may apply
+        # a recommendation to any customer-facing price field.
         return result
 
     def resume_listing(
