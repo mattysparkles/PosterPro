@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, HttpUrl
 from datetime import UTC, datetime
 from sqlalchemy.orm import Session
 
@@ -7,7 +7,7 @@ from app.api.schemas import PricingApplyRequest, PricingBulkRequest
 from app.core.auth import ensure_user_owns_resource, get_current_user, resolve_user_scope
 from app.core.database import get_db
 from app.models.enums import ListingStatus, MarketplaceListingStatus, MarketplaceName
-from app.models.models import Listing, ListingRevision, MarketplaceCrosspostJob, MarketplaceListing, User
+from app.models.models import Listing, ListingRevision, MarketplaceCrosspostJob, MarketplaceListing, PricingResearchComparable, PricingResearchJob, PricingResearchSession, User
 from app.services.alert_service import AlertService
 from app.services.analytics_service import AnalyticsService
 from app.services.listing_optimizer_service import ListingOptimizerService
@@ -25,6 +25,23 @@ router = APIRouter()
 
 class PricingDecisionRequest(BaseModel):
     action: str = Field(min_length=1, max_length=32)
+
+
+class PricingEvidenceCapture(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    price: float = Field(gt=0, le=10000000)
+    shipping_price: float | None = Field(default=None, ge=0, le=1000000)
+    currency: str = Field(default="USD", min_length=3, max_length=8)
+    condition: str | None = Field(default=None, max_length=80)
+    sold_date: datetime | None = None
+    source_url: HttpUrl
+    source_record_id: str | None = Field(default=None, max_length=255)
+    identifiers: dict[str, str] = Field(default_factory=dict)
+
+
+class PricingCaptureRequest(BaseModel):
+    comparables: list[PricingEvidenceCapture] = Field(min_length=1, max_length=100)
+    capture_page_url: HttpUrl
 
 
 @router.get("/analytics/overview")
@@ -76,6 +93,85 @@ def pricing_recommendation(
         return PricingIntelligenceService().recommend_price(db, listing_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/pricing/research-sessions/{listing_id}")
+def create_pricing_research_session(
+    listing_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Create a ready-to-open Seller Hub sold search; no scraping or price write occurs."""
+    listing = db.get(Listing, listing_id)
+    if not listing:
+        raise HTTPException(status_code=404, detail="Listing not found")
+    ensure_user_owns_resource(current_user, listing.user_id)
+    from app.services.ebay_comparable_research import _identity_query
+    query, gtin = _identity_query(listing)
+    if not query and not gtin:
+        raise HTTPException(status_code=409, detail="Add a product title, barcode, brand, or model before opening research.")
+    search = gtin or query
+    from urllib.parse import urlencode
+    url = "https://www.ebay.com/sch/i.html?" + urlencode({"_nkw": search, "LH_Sold": "1", "LH_Complete": "1"})
+    job = PricingResearchJob(user_id=current_user.id, listing_id=listing.id, status="READY_FOR_OPERATOR")
+    db.add(job); db.flush()
+    session = PricingResearchSession(user_id=current_user.id, listing_id=listing.id, job_id=job.id,
+        status="READY", search_query=search, search_url=url, source="ebay_sold_search")
+    db.add(session); db.flush()
+    job.session_id = session.id
+    db.commit()
+    return {"job_id": job.id, "session_id": session.id, "status": session.status,
+            "search_query": search, "search_url": url,
+            "capture_guidance": "Use the authorized Seller Hub Product Research interface. Captures submitted through this endpoint are operator supplied and remain unverified until supported by an approved browser capture adapter."}
+
+
+@router.get("/pricing/research-sessions/{session_id}")
+def get_pricing_research_session(session_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    session = db.get(PricingResearchSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Pricing research session not found")
+    ensure_user_owns_resource(current_user, session.user_id)
+    comps = db.query(PricingResearchComparable).filter_by(session_id=session.id).order_by(PricingResearchComparable.id).all()
+    return {"id": session.id, "listing_id": session.listing_id, "status": session.status,
+            "search_query": session.search_query, "search_url": session.search_url,
+            "created_at": session.created_at.isoformat(), "comparables": [
+                {"id": c.id, "title": c.title, "price": c.price, "shipping_price": c.shipping_price,
+                 "currency": c.currency, "condition": c.condition, "sold_date": c.sold_date.isoformat() if c.sold_date else None,
+                 "source_url": c.source_url, "evidence_type": c.evidence_type,
+                 "verification_status": c.verification_status, "match_confidence": c.match_confidence,
+                 "match_reason": c.match_reason} for c in comps]}
+
+
+@router.post("/pricing/research-sessions/{session_id}/capture")
+def capture_pricing_research(session_id: int, payload: PricingCaptureRequest,
+        db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Persist operator-provided observations as unverified evidence, never sold proof."""
+    session = db.get(PricingResearchSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Pricing research session not found")
+    ensure_user_owns_resource(current_user, session.user_id)
+    page = str(payload.capture_page_url)
+    if not page.startswith("https://www.ebay.com/"):
+        raise HTTPException(status_code=422, detail="Capture page must be an eBay HTTPS page.")
+    created = 0
+    for row in payload.comparables:
+        url = str(row.source_url)
+        if not url.startswith("https://www.ebay.com/itm/"):
+            raise HTTPException(status_code=422, detail="Comparable links must be eBay item URLs.")
+        comp = PricingResearchComparable(session_id=session.id, listing_id=session.listing_id,
+            source_record_id=row.source_record_id, title=row.title, price=row.price,
+            shipping_price=row.shipping_price, currency=row.currency.upper(), condition=row.condition,
+            sold_date=row.sold_date, product_identifiers=row.identifiers, source_url=url,
+            evidence_type="OPERATOR_SUPPLIED", verification_status="UNVERIFIED",
+            match_confidence=0, match_reason="Operator supplied observation; sold status and product identity have not been verified by a trusted browser adapter.",
+            evidence_provenance={"capture_page_url": page, "capture_method": "authenticated_operator_entry", "sold_claim": "unverified"})
+        db.add(comp); created += 1
+    session.status = "CAPTURED_UNVERIFIED"
+    session.captured_at = datetime.utcnow()
+    session.capture_metadata = {"capture_page_url": page, "count": created}
+    db.commit()
+    return {"session_id": session.id, "captured": created, "verification_status": "UNVERIFIED",
+            "recommendation_eligible": False, "message": "Evidence is persisted for review but does not count as a verified sold comparable."}
 
 
 @router.post("/pricing/recommendations/{listing_id}/refresh")

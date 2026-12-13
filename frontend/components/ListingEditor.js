@@ -10,7 +10,7 @@ import Input from "./ui/input";
 import Select from "./ui/select";
 import Textarea from "./ui/textarea";
 import Checkbox from "./ui/checkbox";
-import { toPublicImageUrl, searchEbayCategories, browseEbayCategories, fetchOptionPresets, fetchListingVariants, saveListingVariants } from "../lib/api";
+import { toPublicImageUrl, searchEbayCategories, browseEbayCategories, fetchOptionPresets, fetchListingVariants, saveListingVariants, createPricingResearchSession } from "../lib/api";
 import { formatPosterProDate } from "../lib/dateTime";
 
 const PLATFORM_OPTIONS = [
@@ -406,6 +406,8 @@ export default function ListingEditor({
   const [conditionValue, setConditionValue] = useState(listing.condition || "");
   const [pricingDecisionBusy, setPricingDecisionBusy] = useState(false);
   const [pricingDecisionMessage, setPricingDecisionMessage] = useState("");
+  const [researchSession, setResearchSession] = useState(null);
+  const [researchSessionBusy, setResearchSessionBusy] = useState(false);
   // Do not reset an explicit operator selection when the compact catalog
   // refreshes and returns a stale summary row; the PATCH response is the
   // authoritative value for this open editor.
@@ -429,6 +431,16 @@ export default function ListingEditor({
     } catch (error) {
       setPricingDecisionMessage(error?.message || "PosterPro could not complete that pricing action. Try again or review the item manually.");
     } finally { setPricingDecisionBusy(false); }
+  };
+  const openSellerResearch = async () => {
+    setResearchSessionBusy(true);
+    try {
+      const result = await createPricingResearchSession(listing.id);
+      setResearchSession(result);
+      window.open(result.search_url, "_blank", "noopener,noreferrer");
+    } catch (error) {
+      setResearchSession({ error: error?.message || "Could not create the eBay research session." });
+    } finally { setResearchSessionBusy(false); }
   };
   const router = useRouter();
   const requiresApproval = workflowPreferences?.review_before_publish ?? true;
@@ -1501,6 +1513,14 @@ export default function ListingEditor({
             {pricingAnalysis.external_research_error ? <p role="alert" className="mt-1 text-red-700">{pricingAnalysis.external_research_error}</p> : null}
           </div>
         ) : null}
+        <div className="mt-3 rounded-[12px] border border-[#d0d5dd] bg-white p-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div><p className="font-semibold text-[#101828]">eBay Seller Hub sold research</p><p className="text-[#667085]">Open a targeted completed and sold search in your authorized browser session. Captured entries remain unverified until a trusted capture adapter confirms them.</p></div>
+            <Button type="button" variant="outline" disabled={researchSessionBusy} onClick={openSellerResearch}>{researchSessionBusy ? "Preparing…" : "RESEARCH PRICE"}</Button>
+          </div>
+          {researchSession?.search_url ? <p className="mt-2 text-xs text-[#475467]">Session #{researchSession.session_id} · query: {researchSession.search_query} · <a className="underline" href={researchSession.search_url} target="_blank" rel="noreferrer">Open sold search</a></p> : null}
+          {researchSession?.error ? <p role="alert" className="mt-2 text-xs text-red-700">{researchSession.error}</p> : null}
+        </div>
         <div className="mt-4 grid gap-3 md:grid-cols-3">
           <div className="rounded-[12px] border border-[#e5e7eb] bg-[#fcfcfd] p-3">
             <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[#667085]">Current price</p>

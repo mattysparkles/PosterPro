@@ -17,6 +17,20 @@
 
 # PosterPro Deployment Log
 
+## 2026-12-13 - Pricing research session foundation (not deployed)
+
+- Added durable operator research jobs, sessions, and comparable evidence,
+  with an additive migration. Listing Editor now creates a product-identity
+  search URL filtered to completed/sold results and opens it for the operator.
+- Authenticated captures are persisted as `OPERATOR_SUPPLIED` / `UNVERIFIED`;
+  client claims cannot turn them into verified sold evidence or recommendations.
+- Focused backend pricing tests: 29 passed. Browser extension suite: 212 passed.
+  Frontend production build passed with existing repository warnings.
+- This is an implementation foundation only: trusted browser extraction,
+  Seller Hub export parsing, retryable background execution, bulk controls,
+  and live five-item acceptance are still outstanding. Not deployed; no
+  production rows or seller prices were changed.
+
 ## 2026-09-16 - Compound operator price-increase support
 
 - The structured operator-command parser now supports destination-scoped

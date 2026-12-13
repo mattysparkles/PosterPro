@@ -241,6 +241,52 @@ def test_external_sold_label_without_verified_transaction_is_not_a_sold_comp(db_
     assert result["excluded_comps"][0]["comp_type"] == "unverified_sold_claim"
 
 
+def test_seller_research_session_builds_sold_filtered_search_and_persists_unverified_capture(db_session):
+    from app.api.intelligence import (
+        PricingCaptureRequest, PricingEvidenceCapture,
+        create_pricing_research_session, capture_pricing_research,
+    )
+    from app.models.models import PricingResearchComparable, PricingResearchSession
+    user, listing = _seed_listing(db_session, title="Acme Widget Model 123")
+    listing.item_specifics = {"Brand": "Acme", "MPN": "123"}
+    db_session.commit()
+    prepared = create_pricing_research_session(listing.id, db_session, user)
+    assert "LH_Sold=1" in prepared["search_url"]
+    assert "LH_Complete=1" in prepared["search_url"]
+    assert prepared["search_query"] == "Acme 123"
+
+    captured = capture_pricing_research(prepared["session_id"], PricingCaptureRequest(
+        capture_page_url="https://www.ebay.com/sch/i.html?LH_Sold=1&LH_Complete=1",
+        comparables=[PricingEvidenceCapture(
+            title="Acme Widget 123", price=42.0, source_url="https://www.ebay.com/itm/123456789012",
+            sold_date=datetime.now(UTC),
+        )],
+    ), db_session, user)
+    comp = db_session.query(PricingResearchComparable).one()
+    assert captured["verification_status"] == "UNVERIFIED"
+    assert captured["recommendation_eligible"] is False
+    assert comp.evidence_type == "OPERATOR_SUPPLIED"
+    assert comp.verification_status == "UNVERIFIED"
+    assert comp.evidence_provenance["sold_claim"] == "unverified"
+    assert db_session.get(PricingResearchSession, prepared["session_id"]).status == "CAPTURED_UNVERIFIED"
+
+
+def test_pricing_research_capture_rejects_non_ebay_item_link(db_session):
+    import pytest
+    from fastapi import HTTPException
+    from app.api.intelligence import PricingCaptureRequest, PricingEvidenceCapture, capture_pricing_research
+    from app.models.models import PricingResearchSession
+    user, listing = _seed_listing(db_session, title="Acme Widget Model 123")
+    session = PricingResearchSession(user_id=user.id, listing_id=listing.id, status="READY",
+        search_query="Acme", search_url="https://www.ebay.com/sch/i.html?_nkw=Acme")
+    db_session.add(session); db_session.commit()
+    request = PricingCaptureRequest(capture_page_url="https://www.ebay.com/sch/i.html?LH_Sold=1", comparables=[
+        PricingEvidenceCapture(title="Fake", price=30, source_url="https://example.com/itm/123")])
+    with pytest.raises(HTTPException) as error:
+        capture_pricing_research(session.id, request, db_session, user)
+    assert error.value.status_code == 422
+
+
 def test_existing_operator_price_is_not_replaced_by_research_result(db_session):
     _, listing = _seed_listing(db_session, title="Keurig K-Classic", listing_price=31.50)
     listing.marketplace_data = {"pricing_manual_comps": [

@@ -1525,6 +1525,14 @@ export async function refreshPricingRecommendation(id) {
   });
 }
 
+export async function createPricingResearchSession(id) {
+  return jsonFetch(`${API_BASE}/pricing/research-sessions/${id}`, { method: "POST" });
+}
+
+export async function fetchPricingResearchSession(id) {
+  return jsonFetch(`${API_BASE}/pricing/research-sessions/${id}`);
+}
+
 export async function researchListingFitment(id) {
   return jsonFetch(`${API_BASE}/listings/${id}/fitment/research`, { method: "POST" });
 }

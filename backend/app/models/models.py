@@ -1262,6 +1262,57 @@ class MarketplaceExtensionJob(Base, TimestampMixin):
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
+class PricingResearchJob(Base, TimestampMixin):
+    """Durable, operator-requested pricing research work."""
+    __tablename__ = "pricing_research_jobs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    listing_id: Mapped[int] = mapped_column(ForeignKey("listings.id"), index=True)
+    session_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(32), default="READY_FOR_OPERATOR", index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0)
+    error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class PricingResearchSession(Base, TimestampMixin):
+    """Visible seller research tab and its search provenance."""
+    __tablename__ = "pricing_research_sessions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    listing_id: Mapped[int] = mapped_column(ForeignKey("listings.id"), index=True)
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("pricing_research_jobs.id"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(32), default="READY", index=True)
+    search_query: Mapped[str] = mapped_column(String(255))
+    search_url: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(String(64), default="ebay_sold_search")
+    captured_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    capture_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class PricingResearchComparable(Base, TimestampMixin):
+    """Append-only captured evidence; classification is assigned server-side."""
+    __tablename__ = "pricing_research_comparables"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("pricing_research_sessions.id"), index=True)
+    listing_id: Mapped[int] = mapped_column(ForeignKey("listings.id"), index=True)
+    source_record_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    title: Mapped[str] = mapped_column(Text)
+    price: Mapped[float] = mapped_column(Float)
+    shipping_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    condition: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    sold_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    product_identifiers: Mapped[dict] = mapped_column(JSON, default=dict)
+    source_url: Mapped[str] = mapped_column(Text)
+    evidence_type: Mapped[str] = mapped_column(String(32), index=True)
+    verification_status: Mapped[str] = mapped_column(String(32), index=True)
+    match_confidence: Mapped[float] = mapped_column(Float, default=0)
+    match_reason: Mapped[str] = mapped_column(Text)
+    evidence_provenance: Mapped[dict] = mapped_column(JSON, default=dict)
+    acquired_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    __table_args__ = (UniqueConstraint("session_id", "source_record_id", name="uq_pricing_comp_session_record"),)
+
+
 class MarketplaceImportJob(Base, TimestampMixin):
     __tablename__ = "marketplace_import_jobs"
 
