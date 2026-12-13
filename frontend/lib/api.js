@@ -1533,6 +1533,14 @@ export async function fetchPricingResearchSession(id) {
   return jsonFetch(`${API_BASE}/pricing/research-sessions/${id}`);
 }
 
+export async function capturePricingResearch(sessionId, body) {
+  return jsonFetch(`${API_BASE}/pricing/research-sessions/${sessionId}/capture`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 export async function researchListingFitment(id) {
   return jsonFetch(`${API_BASE}/listings/${id}/fitment/research`, { method: "POST" });
 }

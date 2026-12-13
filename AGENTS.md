@@ -24,6 +24,9 @@
   search URL filtered to completed/sold results and opens it for the operator.
 - Authenticated captures are persisted as `OPERATOR_SUPPLIED` / `UNVERIFIED`;
   client claims cannot turn them into verified sold evidence or recommendations.
+- The Listing Editor provides a structured JSON capture form for the operator
+  to save observations from the authorized browser workflow; it labels these
+  observations unverified and does not apply prices.
 - Focused backend pricing tests: 29 passed. Browser extension suite: 212 passed.
   Frontend production build passed with existing repository warnings.
 - This is an implementation foundation only: trusted browser extraction,

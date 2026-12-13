@@ -10,7 +10,7 @@ import Input from "./ui/input";
 import Select from "./ui/select";
 import Textarea from "./ui/textarea";
 import Checkbox from "./ui/checkbox";
-import { toPublicImageUrl, searchEbayCategories, browseEbayCategories, fetchOptionPresets, fetchListingVariants, saveListingVariants, createPricingResearchSession } from "../lib/api";
+import { toPublicImageUrl, searchEbayCategories, browseEbayCategories, fetchOptionPresets, fetchListingVariants, saveListingVariants, createPricingResearchSession, capturePricingResearch } from "../lib/api";
 import { formatPosterProDate } from "../lib/dateTime";
 
 const PLATFORM_OPTIONS = [
@@ -408,6 +408,8 @@ export default function ListingEditor({
   const [pricingDecisionMessage, setPricingDecisionMessage] = useState("");
   const [researchSession, setResearchSession] = useState(null);
   const [researchSessionBusy, setResearchSessionBusy] = useState(false);
+  const [researchCaptureJson, setResearchCaptureJson] = useState("");
+  const [researchCaptureMessage, setResearchCaptureMessage] = useState("");
   // Do not reset an explicit operator selection when the compact catalog
   // refreshes and returns a stale summary row; the PATCH response is the
   // authoritative value for this open editor.
@@ -441,6 +443,17 @@ export default function ListingEditor({
     } catch (error) {
       setResearchSession({ error: error?.message || "Could not create the eBay research session." });
     } finally { setResearchSessionBusy(false); }
+  };
+  const saveResearchCapture = async () => {
+    if (!researchSession?.session_id) return;
+    setResearchCaptureMessage("");
+    try {
+      const payload = JSON.parse(researchCaptureJson);
+      const result = await capturePricingResearch(researchSession.session_id, payload);
+      setResearchCaptureMessage(`${result.captured} observation(s) saved as UNVERIFIED. They do not affect your price or count as sold comparables.`);
+    } catch (error) {
+      setResearchCaptureMessage(error?.message || "Enter a valid capture JSON object and try again.");
+    }
   };
   const router = useRouter();
   const requiresApproval = workflowPreferences?.review_before_publish ?? true;
@@ -1520,6 +1533,11 @@ export default function ListingEditor({
           </div>
           {researchSession?.search_url ? <p className="mt-2 text-xs text-[#475467]">Session #{researchSession.session_id} · query: {researchSession.search_query} · <a className="underline" href={researchSession.search_url} target="_blank" rel="noreferrer">Open sold search</a></p> : null}
           {researchSession?.error ? <p role="alert" className="mt-2 text-xs text-red-700">{researchSession.error}</p> : null}
+          {researchSession?.session_id ? <div className="mt-3 space-y-2">
+            <label className="block text-xs font-medium text-[#344054]" htmlFor="pricing-research-capture">Operator capture JSON · includes source item URL, price, shipping, condition, and sold date</label>
+            <textarea id="pricing-research-capture" className="min-h-28 w-full rounded-lg border border-[#d0d5dd] p-2 font-mono text-xs" value={researchCaptureJson} onChange={(event) => setResearchCaptureJson(event.target.value)} placeholder={'{"capture_page_url":"https://www.ebay.com/sch/...","comparables":[{"title":"...","price":25,"source_url":"https://www.ebay.com/itm/...","sold_date":"2026-12-01T00:00:00Z"}]}'} />
+            <div className="flex flex-wrap items-center gap-3"><Button type="button" size="sm" variant="outline" onClick={saveResearchCapture}>SAVE UNVERIFIED OBSERVATIONS</Button>{researchCaptureMessage ? <span role="status" className="text-xs text-[#475467]">{researchCaptureMessage}</span> : null}</div>
+          </div> : null}
         </div>
         <div className="mt-4 grid gap-3 md:grid-cols-3">
           <div className="rounded-[12px] border border-[#e5e7eb] bg-[#fcfcfd] p-3">
