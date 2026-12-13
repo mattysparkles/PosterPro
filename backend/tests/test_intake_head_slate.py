@@ -538,6 +538,26 @@ def test_isolated_photo_inspection_contains_native_decoder_crash(monkeypatch):
     assert result['reason'] == 'classifier_process_exit:-11'
 
 
+def test_fast_photo_inspection_skips_full_ocr_for_ordinary_image(monkeypatch):
+    service = IntakeSlateService()
+    monkeypatch.setattr(service, '_load_image_for_cv', lambda _path: np.zeros((800, 600, 3), dtype=np.uint8))
+    monkeypatch.setattr(service, '_score_slate_layout', lambda _image: {
+        'layout_score': 0.2, 'reason': ['low-slate-score'],
+    })
+    class EmptyQrDetector:
+        def detectAndDecode(self, _image):
+            return '', None, None
+    monkeypatch.setattr('app.services.intake_slate.cv2.QRCodeDetector', EmptyQrDetector)
+    monkeypatch.setattr(service, 'classify_photo_for_intake', lambda _path: pytest.fail('full OCR is unnecessary for ordinary images'))
+
+    result = service.inspect_photo_for_intake_fast('/tmp/ordinary-product.jpg')
+
+    assert result['detection']['is_probable_slate'] is False
+    assert result['detection']['reason'][-1] == 'qr_absent'
+    assert result['qr_payload'] is None
+    assert result['freeform_qr'] is None
+
+
 def test_monitor_keeps_syncing_after_isolated_image_classifier_crash(db_session, monkeypatch):
     user = _create_user(db_session, email='classifier-crash-sync@example.com')
     service = IntakeSlateService()

@@ -4063,13 +4063,7 @@ class IntakeSlateService:
         helper = (
             "import json, sys; "
             "from app.services.intake_slate import IntakeSlateService; "
-            "service = IntakeSlateService(); "
-            "path = sys.argv[1]; "
-            "detection = service.classify_photo_for_intake(path); "
-            "payload = detection.get('detected_slate_payload') or ("
-            "service.decode_slate_payload(path) if (detection.get('is_qr_candidate') or detection.get('is_probable_slate')) else None); "
-            "freeform = service.decode_freeform_qr_observation(path) if (not payload and detection.get('is_qr_candidate')) else None; "
-            "print(json.dumps({'detection': detection, 'qr_payload': payload, 'freeform_qr': freeform}))"
+            "print(json.dumps(IntakeSlateService().inspect_photo_for_intake_fast(sys.argv[1])))"
         )
         try:
             completed = subprocess.run(
@@ -4099,6 +4093,85 @@ class IntakeSlateService:
         if not isinstance(result, dict) or not isinstance(result.get("detection"), dict):
             return {"classification_unavailable": True, "reason": "classifier_invalid_output"}
         return result
+
+    def inspect_photo_for_intake_fast(self, image_path: str) -> dict[str, Any]:
+        """Use a cheap QR/layout pass before expensive slate OCR.
+
+        Most timeline photos are ordinary product/inventory photos. Running
+        the full multi-crop OCR pipeline on every photo was needlessly slow.
+        A decoded QR or slate-like layout still goes through the full existing
+        classifier and identity checks.
+        """
+        image = self._load_image_for_cv(str(image_path))
+        if image is None:
+            return {
+                "detection": {"is_qr_candidate": False, "is_probable_slate": False, "reason": ["unreadable_image"]},
+                "qr_payload": None,
+                "freeform_qr": None,
+            }
+        height, width = image.shape[:2]
+        longest = max(height, width)
+        probe = image if longest <= 1600 else cv2.resize(
+            image,
+            (max(1, int(width * 1600 / longest)), max(1, int(height * 1600 / longest))),
+            interpolation=cv2.INTER_AREA,
+        )
+        layout = self._score_slate_layout(probe)
+        qr_value = ""
+        qr_detected = False
+        try:
+            decoded, points, _straight = cv2.QRCodeDetector().detectAndDecode(probe)
+            qr_value = str(decoded or "").strip()
+            qr_detected = points is not None
+        except Exception:
+            # The surrounding isolated process contains native decoder faults.
+            qr_detected = False
+        if qr_value:
+            payload = self._coerce_slate_json(qr_value)
+            token = self._public_slate_token(qr_value)
+            if payload is None and token:
+                payload = self._slate_payload_for_public_token(token)
+            freeform = None if payload or token else self._freeform_qr_observation_from_values([qr_value])
+            return {
+                "detection": {
+                    "is_qr_candidate": True,
+                    "is_probable_slate": bool(payload),
+                    "has_slate_text": bool(payload),
+                    "detected_slate_payload": payload,
+                    "layout_score": layout["layout_score"],
+                    "reason": [*layout["reason"], "decoded_qr"],
+                },
+                "qr_payload": payload,
+                "freeform_qr": freeform,
+            }
+        # For low-slate-score photos, an undecoded QR-like square is common in
+        # packaging and backgrounds. Do not run many OCR crops on it. Strong
+        # layouts continue through the original rigorous classifier.
+        if float(layout.get("layout_score") or 0) < 0.52:
+            return {
+                "detection": {
+                    "is_qr_candidate": False,
+                    "is_probable_slate": False,
+                    "has_slate_text": False,
+                    "detected_slate_payload": None,
+                    "layout_score": layout["layout_score"],
+                    "reason": [*layout["reason"], "fast_path_no_slate_signal", "qr_detected_without_readable_payload" if qr_detected else "qr_absent"],
+                },
+                "qr_payload": None,
+                "freeform_qr": None,
+            }
+        detection = self.classify_photo_for_intake(str(image_path))
+        payload = detection.get("detected_slate_payload") or (
+            self.decode_slate_payload(str(image_path))
+            if (detection.get("is_qr_candidate") or detection.get("is_probable_slate"))
+            else None
+        )
+        freeform = (
+            self.decode_freeform_qr_observation(str(image_path))
+            if not payload and detection.get("is_qr_candidate")
+            else None
+        )
+        return {"detection": detection, "qr_payload": payload, "freeform_qr": freeform}
 
     @staticmethod
     def _slate_payload_for_public_token(token: str) -> dict[str, Any] | None:
