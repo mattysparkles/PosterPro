@@ -1551,21 +1551,21 @@ class IntakeSlateService:
                 continue
             logger.info("intake_image_downloaded", extra={"user_id": user.id, "source_photo_id": source_photo_id, "local_path": local_path})
             content_hash = self._hash_file(local_path)
-            detection = self.classify_photo_for_intake(local_path)
-            qr_payload = detection.get("detected_slate_payload") or (
-                self.decode_slate_payload_isolated(local_path)
-                if (detection.get("is_qr_candidate") or detection.get("is_probable_slate"))
-                else None
-            )
-            # Historical box labels can contain plain descriptive QR text
-            # rather than a PosterPro Slate payload. Preserve that evidence
-            # separately; it must never create/merge a Slate or become a
-            # customer-facing product image merely because it decodes.
-            freeform_qr = (
-                self.decode_freeform_qr_observation(local_path)
-                if not qr_payload and detection.get("is_qr_candidate")
-                else None
-            )
+            # OpenCV's native QR detector has crashed the long-lived Celery
+            # worker on some valid Google Photos images (SIGSEGV in
+            # cv2.abi3.so). Run all native image classification in a bounded
+            # child process so one unusual image cannot strand the remaining
+            # album rows in `processing`.
+            inspection = self.inspect_photo_for_intake_isolated(local_path)
+            detection = inspection.get("detection") or {
+                "is_qr_candidate": False,
+                "is_probable_slate": False,
+                "classification_unavailable": True,
+                "reason": [inspection.get("reason") or "isolated_classifier_unavailable"],
+            }
+            classification_unavailable = bool(inspection.get("classification_unavailable"))
+            qr_payload = inspection.get("qr_payload")
+            freeform_qr = inspection.get("freeform_qr")
             metadata = {
                 "album_url": source_url,
                 "source_url": entry.get("url"),
@@ -1573,7 +1573,9 @@ class IntakeSlateService:
                 "capture_time": entry.get("captured_at"),
                 "slate_detection_version": SLATE_DETECTION_VERSION,
                 "slate_detection_checked_at": datetime.now(UTC).isoformat(),
-                "slate_detection_result": "matched" if qr_payload else ("freeform_qr" if freeform_qr else ("probable_slate_candidate" if detection.get("is_probable_slate") else "no_match")),
+                "slate_detection_result": "matched" if qr_payload else ("freeform_qr" if freeform_qr else ("classifier_unavailable_review" if classification_unavailable else ("probable_slate_candidate" if detection.get("is_probable_slate") else "no_match"))),
+                "classification_unavailable": classification_unavailable,
+                "classification_review_required": classification_unavailable,
                 "slate_detection": detection,
                 "timeline": self._timeline_metadata(entry),
                 "source_fingerprint": self._source_fingerprint(entry),
@@ -1593,10 +1595,10 @@ class IntakeSlateService:
                 captured_at=self._parse_datetime(entry.get("captured_at")),
                 uploaded_at=self._parse_datetime(entry.get("uploaded_at")),
                 imported_at=datetime.now(UTC),
-                image_type="slate" if qr_payload else ("freeform_qr" if freeform_qr else ("slate_candidate" if detection.get("is_probable_slate") else "product")),
+                image_type="slate" if qr_payload else ("freeform_qr" if freeform_qr else ("classification_review" if classification_unavailable else ("slate_candidate" if detection.get("is_probable_slate") else "product"))),
                 is_slate=bool(qr_payload),
-                is_public_listing_candidate=not bool(qr_payload) and not bool(freeform_qr) and not bool(detection.get("is_probable_slate")),
-                is_internal_only=bool(qr_payload) or bool(freeform_qr) or bool(detection.get("is_probable_slate")),
+                is_public_listing_candidate=not bool(qr_payload) and not bool(freeform_qr) and not bool(detection.get("is_probable_slate")) and not classification_unavailable,
+                is_internal_only=bool(qr_payload) or bool(freeform_qr) or bool(detection.get("is_probable_slate")) or classification_unavailable,
                 metadata_json=metadata,
             )
             db.add(photo)
@@ -4046,6 +4048,57 @@ class IntakeSlateService:
         if len(parts) >= 3 and parts[-3:-1] in (["scan", "item"], ["public", "item"]):
             return parts[-1]
         return None
+
+    def inspect_photo_for_intake_isolated(
+        self, image_path: str, *, timeout_seconds: int = 20
+    ) -> dict[str, Any]:
+        """Run native image/QR inspection outside the Celery worker process.
+
+        A native decoder crash is represented as a review-needed result. The
+        downloaded original is retained and the caller can continue processing
+        later album items without treating uncertain media as publishable.
+        """
+        backend_root = str(Path(__file__).resolve().parents[2])
+        env = {**os.environ, "PYTHONPATH": backend_root}
+        helper = (
+            "import json, sys; "
+            "from app.services.intake_slate import IntakeSlateService; "
+            "service = IntakeSlateService(); "
+            "path = sys.argv[1]; "
+            "detection = service.classify_photo_for_intake(path); "
+            "payload = detection.get('detected_slate_payload') or ("
+            "service.decode_slate_payload(path) if (detection.get('is_qr_candidate') or detection.get('is_probable_slate')) else None); "
+            "freeform = service.decode_freeform_qr_observation(path) if (not payload and detection.get('is_qr_candidate')) else None; "
+            "print(json.dumps({'detection': detection, 'qr_payload': payload, 'freeform_qr': freeform}))"
+        )
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-c", helper, str(image_path)],
+                capture_output=True,
+                text=True,
+                timeout=max(1, int(timeout_seconds)),
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {"classification_unavailable": True, "reason": "classifier_timeout"}
+        except Exception as exc:
+            return {
+                "classification_unavailable": True,
+                "reason": f"classifier_process_error:{exc.__class__.__name__}",
+            }
+        if completed.returncode != 0:
+            return {
+                "classification_unavailable": True,
+                "reason": f"classifier_process_exit:{completed.returncode}",
+            }
+        try:
+            result = json.loads(str(completed.stdout or "").strip().splitlines()[-1])
+        except (json.JSONDecodeError, IndexError):
+            return {"classification_unavailable": True, "reason": "classifier_invalid_output"}
+        if not isinstance(result, dict) or not isinstance(result.get("detection"), dict):
+            return {"classification_unavailable": True, "reason": "classifier_invalid_output"}
+        return result
 
     @staticmethod
     def _slate_payload_for_public_token(token: str) -> dict[str, Any] | None:

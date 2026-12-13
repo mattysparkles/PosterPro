@@ -525,6 +525,63 @@ def test_classify_photo_for_intake_does_not_promote_layout_only_product_photo(mo
     assert result['detected_slate_payload'] is None
 
 
+def test_isolated_photo_inspection_contains_native_decoder_crash(monkeypatch):
+    service = IntakeSlateService()
+    monkeypatch.setattr(
+        'app.services.intake_slate.subprocess.run',
+        lambda *_args, **_kwargs: type('ProcessResult', (), {'returncode': -11, 'stdout': '', 'stderr': ''})(),
+    )
+
+    result = service.inspect_photo_for_intake_isolated('/tmp/image.jpg')
+
+    assert result['classification_unavailable'] is True
+    assert result['reason'] == 'classifier_process_exit:-11'
+
+
+def test_monitor_keeps_syncing_after_isolated_image_classifier_crash(db_session, monkeypatch):
+    user = _create_user(db_session, email='classifier-crash-sync@example.com')
+    service = IntakeSlateService()
+    service.save_settings(db=db_session, user=user, payload={
+        'enabled': True,
+        'album_url': 'https://photos.app.goo.gl/classifier-crash-sync',
+        'auto_draft_listing': False,
+    })
+    paths = {
+        'crash-photo': _make_image_file('classifier-crash-photo', 'orange'),
+        'good-photo': _make_image_file('classifier-good-photo', 'blue'),
+    }
+    entries = [
+        {
+            'url': key,
+            'source_photo_id': key,
+            'suggested_basename': key,
+            'original_filename': f'{key}.jpg',
+            'source_order': index,
+            'captured_at': (datetime.now(UTC) - timedelta(minutes=2) + timedelta(seconds=index)).isoformat(),
+        }
+        for index, key in enumerate(paths, start=1)
+    ]
+    monkeypatch.setattr(service.google_photos, 'enumerate_photo_entries', lambda _url: GooglePhotoEnumeration(entries, enumeration_complete=True, provider_item_count=2))
+    monkeypatch.setattr(service.storage, 'save_from_url', lambda url, **_kwargs: paths[url])
+    monkeypatch.setattr(service, 'inspect_photo_for_intake_isolated', lambda path, **_kwargs: (
+        {'classification_unavailable': True, 'reason': 'classifier_process_exit:-11'}
+        if path == paths['crash-photo']
+        else {'detection': {'is_qr_candidate': False, 'is_probable_slate': False}, 'qr_payload': None, 'freeform_qr': None}
+    ))
+    monkeypatch.setattr('app.workers.tasks.drain_intake_provider_media_task.apply_async', lambda *args, **kwargs: None)
+
+    result = service.monitor_google_album(db_session, user=user)
+
+    uncertain = db_session.query(IntakePhoto).filter_by(user_id=user.id, source_photo_id='crash-photo').one()
+    normal = db_session.query(IntakePhoto).filter_by(user_id=user.id, source_photo_id='good-photo').one()
+    assert result['imported'] == 2
+    assert uncertain.is_internal_only is True
+    assert uncertain.is_public_listing_candidate is False
+    assert uncertain.metadata_json['classification_unavailable'] is True
+    assert normal.is_public_listing_candidate is True
+    assert db_session.query(IntakeProviderMedia).filter_by(user_id=user.id, processing_status='processed').count() == 2
+
+
 def test_voice_transcription_uses_backend_audio_helper(db_session, monkeypatch):
     _create_user(db_session, email='voice-transcribe@example.com')
     service = IntakeSlateService()
@@ -2658,8 +2715,11 @@ def test_monitor_late_photo_reconciles_existing_draft_by_capture_time(db_session
         lambda _url: GooglePhotoEnumeration(entries, enumeration_complete=True),
     )
     monkeypatch.setattr(service.storage, 'save_from_url', lambda url, **_kwargs: files[url])
-    monkeypatch.setattr(service, 'classify_photo_for_intake', lambda _path: {'is_qr_candidate': True, 'is_probable_slate': False})
-    monkeypatch.setattr(service, 'decode_slate_payload_isolated', lambda path, **_kwargs: payloads.get(path))
+    monkeypatch.setattr(service, 'inspect_photo_for_intake_isolated', lambda path, **_kwargs: {
+        'detection': {'is_qr_candidate': True, 'is_probable_slate': False},
+        'qr_payload': payloads.get(path),
+        'freeform_qr': None,
+    })
 
     first = service.monitor_google_album(db_session, user=user)
     batch_a = db_session.query(IntakePhotoBatch).filter_by(user_id=user.id, item_id=slate_a.item_id).one()
@@ -2716,8 +2776,11 @@ def test_monitor_late_slate_splits_existing_group_without_duplicate_items(db_ses
         lambda _url: GooglePhotoEnumeration(entries, enumeration_complete=True),
     )
     monkeypatch.setattr(service.storage, 'save_from_url', lambda url, **_kwargs: files[url])
-    monkeypatch.setattr(service, 'classify_photo_for_intake', lambda _path: {'is_qr_candidate': True, 'is_probable_slate': False})
-    monkeypatch.setattr(service, 'decode_slate_payload_isolated', lambda path, **_kwargs: payloads.get(path))
+    monkeypatch.setattr(service, 'inspect_photo_for_intake_isolated', lambda path, **_kwargs: {
+        'detection': {'is_qr_candidate': True, 'is_probable_slate': False},
+        'qr_payload': payloads.get(path),
+        'freeform_qr': None,
+    })
 
     service.monitor_google_album(db_session, user=user)
     middle = db_session.query(IntakePhoto).filter_by(user_id=user.id, source_photo_id='split-b-1').one()
@@ -2854,7 +2917,11 @@ def test_discovery_persists_entire_enumeration_before_chunked_processing(db_sess
     ]
     monkeypatch.setattr(service.google_photos, 'enumerate_photo_entries', lambda _url: GooglePhotoEnumeration(entries, enumeration_complete=True, provider_item_count=125))
     monkeypatch.setattr(service.storage, 'save_from_url', lambda *_args, **_kwargs: image_path)
-    monkeypatch.setattr(service, 'classify_photo_for_intake', lambda _path: {'is_qr_candidate': False, 'is_probable_slate': False})
+    monkeypatch.setattr(service, 'inspect_photo_for_intake_isolated', lambda _path, **_kwargs: {
+        'detection': {'is_qr_candidate': False, 'is_probable_slate': False},
+        'qr_payload': None,
+        'freeform_qr': None,
+    })
     monkeypatch.setattr('app.workers.tasks.drain_intake_provider_media_task.apply_async', lambda *args, **kwargs: None)
 
     first = service.monitor_google_album(db_session, user=user)
