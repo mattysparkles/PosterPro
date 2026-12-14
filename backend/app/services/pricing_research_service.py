@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.models import Listing
+from app.models.models import Listing, PricingResearchComparable
 from app.services.listing_specificity import assess_listing_specificity
 from app.services.listing_review import summarize_listing_readiness
 
@@ -49,12 +49,14 @@ def _normalized_title(title: str | None) -> str:
 def _extract_identifiers(listing: Listing) -> dict[str, str]:
     specifics = listing.item_specifics or {}
     source = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
-    identifiers = {
-        "brand": str(specifics.get("Brand") or source.get("brand") or "").strip(),
-        "model": str(specifics.get("Model") or specifics.get("MPN") or source.get("model") or "").strip(),
-        "upc": str(specifics.get("UPC") or source.get("upc") or "").strip(),
-        "asin": str(source.get("asin") or source.get("amazon_match_asin") or "").strip(),
-    }
+    normalized = {str(key).strip().casefold(): value for key, value in {**source, **specifics}.items()}
+    identifiers = {key: str(normalized.get(key) or "").strip() for key in (
+        "brand", "manufacturer", "model", "mpn", "upc", "gtin", "ean", "asin",
+        "capacity", "size", "variant", "generation", "pack count",
+    )}
+    identifiers["asin"] = identifiers["asin"] or str(source.get("amazon_match_asin") or "").strip()
+    identifiers["model"] = identifiers["model"] or identifiers["mpn"]
+    identifiers["upc"] = identifiers["upc"] or identifiers["gtin"] or identifiers["ean"]
     return {key: value for key, value in identifiers.items() if value}
 
 
@@ -228,6 +230,44 @@ def _local_active_comps(db: Session, listing: Listing) -> list[dict]:
     return out
 
 
+def _captured_research_comps(db: Session, listing: Listing) -> list[dict]:
+    rows = db.execute(
+        select(PricingResearchComparable).where(PricingResearchComparable.listing_id == listing.id)
+        .order_by(PricingResearchComparable.acquired_at.desc(), PricingResearchComparable.id.desc())
+    ).scalars().all()
+    comps: list[dict] = []
+    seen: set[str] = set()
+    for row in rows:
+        status = str(row.verification_status or "UNVERIFIED").upper()
+        if status not in {"VERIFIED_SOLD", "OPERATOR_ATTESTED_SOLD", "ACTIVE_ASKING", "COMPLETED_UNSOLD", "UNVERIFIED"}:
+            status = "UNVERIFIED"
+        source_id = str(row.source_record_id or "").strip()
+        if source_id and source_id in seen:
+            continue
+        if source_id:
+            seen.add(source_id)
+        comp_type = {
+            "VERIFIED_SOLD": "sold",
+            "OPERATOR_ATTESTED_SOLD": "operator_attested_sold",
+            "ACTIVE_ASKING": "active",
+            "COMPLETED_UNSOLD": "completed_unsold",
+            "UNVERIFIED": "unverified",
+        }[status]
+        comps.append({
+            "source_marketplace": "ebay", "comp_type": comp_type, "title": row.title,
+            "price": row.price, "shipping_price": row.shipping_price, "currency": row.currency,
+            "total_price": round(float(row.price) + float(row.shipping_price or 0), 2),
+            "condition": row.condition, "sold_date": row.sold_date.isoformat() if row.sold_date else None,
+            "source_url": row.source_url, "matched_identifiers": row.product_identifiers or {},
+            "normalized_title_tokens": sorted(_tokens(row.title)), "manual": status == "OPERATOR_ATTESTED_SOLD",
+            "source_label": f"eBay {status.replace('_', ' ').lower()}",
+            "source_record_id": source_id or None, "evidence_type": row.evidence_type,
+            "verification_status": status, "evidence_provenance": row.evidence_provenance or {},
+            "sold_evidence_verified": status == "VERIFIED_SOLD",
+        })
+    return comps
+
+
 def _external_comps(external: list[dict] | None) -> list[dict]:
     rows: list[dict] = []
     for row in external or []:
@@ -292,6 +332,7 @@ class PricingResearchService:
         comps.extend(_manual_comps(listing))
         comps.extend(_local_historical_comps(db, listing))
         comps.extend(_local_active_comps(db, listing))
+        comps.extend(_captured_research_comps(db, listing))
         comps.extend(_external_comps(external_comparables))
 
         included: list[dict] = []
@@ -303,9 +344,11 @@ class PricingResearchService:
             else:
                 excluded.append(scored)
 
-        sold = [comp for comp in included if comp["comp_type"] in {"sold", "completed"}]
+        verified_sold = [comp for comp in included if comp["comp_type"] in {"sold", "completed"} and (comp.get("verification_status") == "VERIFIED_SOLD" or comp.get("source_marketplace") == "posterpro" or comp.get("sold_evidence_verified") is True)]
+        operator_attested_sold = [comp for comp in included if comp["comp_type"] == "operator_attested_sold"]
+        sold = [comp for comp in included if comp["comp_type"] in {"sold", "completed", "operator_attested_sold"}]
         active = [comp for comp in included if comp["comp_type"] == "active"]
-        manual = [comp for comp in included if comp["comp_type"] == "manual" or comp.get("manual")]
+        manual = [comp for comp in included if comp["comp_type"] == "manual" or (comp.get("manual") and comp["comp_type"] != "operator_attested_sold")]
         source_only = [comp for comp in included if comp["comp_type"] == "source_price"]
         sold_prices = [comp["total_price"] for comp in sold if comp.get("total_price")]
         active_prices = [comp["total_price"] for comp in active if comp.get("total_price")]
@@ -336,7 +379,9 @@ class PricingResearchService:
             floor_price = quick_sale
             stretch_price = round(ordered_sold[min(len(ordered_sold) - 1, int((len(ordered_sold) - 1) * 0.75))], 2)
 
-        confidence = self._confidence(included, sold_count=len(sold), active_count=len(active), weak_pricing=weak_pricing)
+        confidence = self._confidence(included, sold_count=len(verified_sold), active_count=len(active), weak_pricing=weak_pricing)
+        if operator_attested_sold and not verified_sold:
+            confidence = max(0.30, round(confidence - 0.12, 2))
         warning = None
         if weak_pricing:
             warning = "Weak pricing confidence: no strong sold comps available."
@@ -351,8 +396,10 @@ class PricingResearchService:
         manual_override_price = _safe_float(marketplace_data.get("manual_price_override"))
         if manual_override_price:
             pricing_provenance = "operator"
-        elif sold:
+        elif verified_sold:
             pricing_provenance = "sold_comps"
+        elif operator_attested_sold:
+            pricing_provenance = "operator_attested_sold_comps"
         elif manual:
             # Operator-entered comparable evidence is useful for a reviewed
             # recommendation, but it must remain visibly distinct from sold
@@ -364,19 +411,20 @@ class PricingResearchService:
             pricing_provenance = "retail_reference"
         else:
             pricing_provenance = "ai_estimate" if listing.estimated_value or estimated_value_override else "legacy_unverified" if listing.listing_price or listing.suggested_price else "unknown"
-        research_supported = pricing_provenance in {"sold_comps", "operator", "operator_comparables"}
+        research_supported = pricing_provenance in {"sold_comps", "operator_attested_sold_comps", "operator", "operator_comparables"}
         generated_at = datetime.utcnow().isoformat()
         stale_after = (datetime.utcnow() + timedelta(days=STALE_PRICING_DAYS)).isoformat()
         current_price = listing.listing_price or listing.suggested_price or _safe_float(existing_analysis.get("current_price"))
         if preserve_manual_override and manual_override_price:
             current_price = manual_override_price
 
-        sold_median = self._median(sold_prices) if sold_prices else None
+        verified_sold_prices = [comp["total_price"] for comp in verified_sold if comp.get("total_price")]
+        sold_median = self._median(verified_sold_prices) if verified_sold_prices else None
         sold_confidence = round(sum(float(comp.get("relevance_score") or 0) for comp in sold) / len(sold), 2) if sold else 0.0
         risk_level = "NONE"
         price_gap_percent = None
         evidence_signature = None
-        if current_price is not None and sold_median and len(sold) >= 3 and confidence >= 0.70 and sold_confidence >= 0.60:
+        if current_price is not None and sold_median and len(verified_sold) >= 3 and confidence >= 0.70 and sold_confidence >= 0.60:
             price_gap_percent = round(max(0.0, 1.0 - float(current_price) / sold_median) * 100, 1)
             if float(current_price) <= sold_median * 0.40:
                 risk_level = "SEVERE"
@@ -411,6 +459,8 @@ class PricingResearchService:
             shipping_note=shipping_note,
             warning=warning,
         )
+        if operator_attested_sold:
+            explanation += f" {len(operator_attested_sold)} operator-attested sold observation(s) are not independently verified."
 
         return {
             "listing_id": listing.id,
@@ -444,6 +494,8 @@ class PricingResearchService:
             "reasoning": explanation,
             "comp_count_used": len(included),
             "sold_comp_count_used": len(sold),
+            "verified_sold_comp_count": len(verified_sold),
+            "operator_attested_sold_comp_count": len(operator_attested_sold),
             "active_comp_count_used": len(active),
             "condition_adjustment_explanation": f"Comparables were filtered by condition; no universal condition multiplier applied ({_condition_bucket(listing)}).",
             "shipping_price_interaction_note": shipping_note,
@@ -466,6 +518,8 @@ class PricingResearchService:
             "stale": self._is_stale(existing_analysis),
             "provider_summary": {
                 "local_sold": len([comp for comp in included if comp["source_marketplace"] == "posterpro" and comp["comp_type"] in {"sold", "completed"}]),
+                "verified_sold": len(verified_sold),
+                "operator_attested_sold": len(operator_attested_sold),
                 "local_active": len([comp for comp in included if comp["source_marketplace"] == "posterpro" and comp["comp_type"] == "active"]),
                 "manual": len([comp for comp in included if comp.get("manual")]),
                 "source_price": len([comp for comp in included if comp["comp_type"] == "source_price"]),
@@ -479,16 +533,16 @@ class PricingResearchService:
         score = 0.18
         reasons: list[str] = []
         mismatch_flags: list[str] = []
-        if comp.get("comp_type") == "unverified_sold_claim":
+        if comp.get("comp_type") in {"unverified_sold_claim", "completed_unsold", "unverified"}:
             return {
                 **comp, "relevance_score": 0.0, "confidence": 0.0,
                 "include": False, "included": False, "excluded": True,
-                "reason_included": None, "reason_excluded": "completed-sale claim lacks verified transaction evidence",
-                "mismatch_flags": ["unverified_sold_claim"],
+                "reason_included": None, "reason_excluded": "completed-unsold or unverified evidence is not eligible for a price recommendation",
+                "mismatch_flags": [str(comp.get("comp_type") or "unverified")],
             }
         # Known conflicting product identifiers are decisive. Keyword overlap
         # must never rescue a different UPC/ASIN/model/MPN.
-        for key in ("upc", "asin", "model", "mpn"):
+        for key in ("upc", "gtin", "ean", "asin", "model", "mpn", "capacity", "size", "variant", "generation", "pack count"):
             left = str(identifiers.get(key) or "").strip().lower()
             right = str(comp_identifiers.get(key) or "").strip().lower()
             if left and right and left != right:

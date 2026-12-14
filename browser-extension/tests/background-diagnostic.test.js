@@ -43,7 +43,8 @@ function loadBackgroundHarness(options = {}) {
         currentTab = { ...currentTab, ...change };
         return { ...currentTab };
       },
-      async create({ url }) {
+      async create({ url, active }) {
+        options.onCreate?.({ url, active });
         if (!options.allowCreate) throw new Error("Unexpected replacement tab creation");
         const id = Number(currentTab.id || 17) + 1;
         currentTab = { id, url, status: "complete", ...(options.currentTab || {}), id };
@@ -73,12 +74,26 @@ function loadBackgroundHarness(options = {}) {
     },
     scripting: { async executeScript() { return []; } },
   };
-  const source = `${fs.readFileSync(path.join(__dirname, "..", "background.js"), "utf8")}\nglobalThis.__backgroundTest = { apiRoot, deviceRequest, noteSuccessfulDeviceHeartbeat, openAutomationTab, openLocalMercariSellTab, rememberAutomationTab, facebookTabHygiene, encodeFacebookContextProbe, makeExecutionDiagnostic, prepareDiagnosticContent, waitForTabComplete, requireMarketplaceFormReady, activateValidatedMarketplaceControl, handleMarketplaceControlRequest, probeActiveFacebookDescriptionDom, runFacebookReconciliationTask, reconcileLostFacebookSubmit, validateFacebookSubmitIdentity, isExpiredPreSubmitFacebookCreate, renewRunningMarketplaceJobLease, pollMarketplaceQueue, sendFacebookFormFillWithWatchdog, downloadCanonicalImages, runMercariInventoryDryRun, setFacebookFormProgress, activeFacebookFormProgress, setQueuePollActive: (value) => { queuePollActive = value; } };`;
+  const source = `${fs.readFileSync(path.join(__dirname, "..", "background.js"), "utf8")}\nglobalThis.__backgroundTest = { apiRoot, deviceRequest, noteSuccessfulDeviceHeartbeat, openAutomationTab, openLocalMercariSellTab, openEbaySoldSearch, rememberAutomationTab, facebookTabHygiene, encodeFacebookContextProbe, makeExecutionDiagnostic, prepareDiagnosticContent, waitForTabComplete, requireMarketplaceFormReady, activateValidatedMarketplaceControl, handleMarketplaceControlRequest, probeActiveFacebookDescriptionDom, runFacebookReconciliationTask, reconcileLostFacebookSubmit, validateFacebookSubmitIdentity, isExpiredPreSubmitFacebookCreate, renewRunningMarketplaceJobLease, pollMarketplaceQueue, sendFacebookFormFillWithWatchdog, downloadCanonicalImages, runMercariInventoryDryRun, setFacebookFormProgress, activeFacebookFormProgress, setQueuePollActive: (value) => { queuePollActive = value; } };`;
   const context = { chrome, URL, Date, Promise, setTimeout, clearTimeout, AbortController, console, crypto: { randomUUID: () => "test-uuid" }, fetch: options.fetch || (async () => { throw new Error("Unexpected network access"); }) };
   context.globalThis = context;
   vm.runInNewContext(source, context);
   return { api: context.__backgroundTest, state, get updateAttempts() { return updateAttempts; }, get reloadAttempts() { return reloadAttempts; } };
 }
+
+test("eBay sold research opens only a validated search in an inactive paired-browser tab", async () => {
+  const creates = [];
+  const harness = loadBackgroundHarness({ deviceToken: "paired-token", allowCreate: true, onCreate: (request) => creates.push(request) });
+  harness.state.posterproDevice = { id: 7 };
+  const url = "https://www.ebay.com/sch/i.html?_nkw=Keurig+K-Classic&LH_Sold=1&LH_Complete=1";
+  const result = await harness.api.openEbaySoldSearch(url);
+  assert.equal(result.ok, true);
+  assert.equal(result.activated, false);
+  assert.equal(creates[0].active, false);
+  assert.equal(creates[0].url, url);
+  assert.equal((await harness.api.openEbaySoldSearch("https://www.ebay.com/itm/123456789012")).error_code, "EBAY_SOLD_SEARCH_REQUIRED");
+  assert.equal((await loadBackgroundHarness().api.openEbaySoldSearch(url)).error_code, "BROWSER_NOT_PAIRED");
+});
 
 test("Mercari inventory dry-run hard boundary rejects any job that is not the dedicated diagnostic operation", async () => {
   const harness = loadBackgroundHarness();

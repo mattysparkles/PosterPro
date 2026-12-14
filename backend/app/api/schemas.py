@@ -914,6 +914,7 @@ class PricingApplyRequest(BaseModel):
     strategy: str = "recommended"
     override_reason: str | None = None
     operator_entered_price: float | None = Field(default=None, gt=0, le=1000000)
+    research_session_id: int | None = Field(default=None, gt=0)
 
 
 class ConnectMarketplaceResponse(BaseModel):

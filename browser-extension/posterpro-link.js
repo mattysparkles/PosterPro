@@ -82,6 +82,15 @@
       }
       return;
     }
+    if (data.type === "OPEN_EBAY_SOLD_RESEARCH") {
+      try {
+        const result = await sendExtensionMessage({ action: "open_ebay_sold_search", url: data.search_url });
+        report("EBAY_RESEARCH_TAB_OPENED", result || { ok: false });
+      } catch (error) {
+        report("EBAY_RESEARCH_TAB_OPENED", { ok: false, error_code: error?.code || "EBAY_RESEARCH_TAB_OPEN_FAILED", error: String(error?.message || error).slice(0, 220) });
+      }
+      return;
+    }
     if (data.type !== "PAIR_EXTENSION") return;
     if (pairingInProgress) return;
     if (!lastTrustedAuthorizationClick) {

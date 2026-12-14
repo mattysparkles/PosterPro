@@ -1533,11 +1533,27 @@ export async function fetchPricingResearchSession(id) {
   return jsonFetch(`${API_BASE}/pricing/research-sessions/${id}`);
 }
 
+export async function fetchLatestPricingResearchForListing(listingId) {
+  return jsonFetch(`${API_BASE}/pricing/research-sessions/listing/${listingId}/latest`);
+}
+
 export async function capturePricingResearch(sessionId, body) {
   return jsonFetch(`${API_BASE}/pricing/research-sessions/${sessionId}/capture`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+  });
+}
+
+export async function capturePricingResearchClipboard(sessionId, body) {
+  return jsonFetch(`${API_BASE}/pricing/research-sessions/${sessionId}/capture-clipboard`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+export async function decidePricingResearchSession(sessionId, action = "KEEP_CURRENT_PRICE") {
+  return jsonFetch(`${API_BASE}/pricing/research-sessions/${sessionId}/decision`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }),
   });
 }
 

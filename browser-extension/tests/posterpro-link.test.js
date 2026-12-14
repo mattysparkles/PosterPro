@@ -118,6 +118,20 @@ test("Mercari local connect command opens through the paired extension without t
   assert.equal(h.outbound.at(-1).message.marketplace, "mercari");
 });
 
+test("ordinary eBay sold search is opened through the extension without page capture permissions", async () => {
+  const h = harness();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await h.listeners["window:message"]({
+    source: h.context.window,
+    origin: h.context.location.origin,
+    data: { source: "posterpro-settings", type: "OPEN_EBAY_SOLD_RESEARCH", search_url: "https://www.ebay.com/sch/i.html?_nkw=keurig+K-Classic&LH_Sold=1&LH_Complete=1" },
+  });
+  assert.equal(JSON.stringify(h.runtimeMessages.at(-1)), JSON.stringify({ action: "open_ebay_sold_search", url: "https://www.ebay.com/sch/i.html?_nkw=keurig+K-Classic&LH_Sold=1&LH_Complete=1" }));
+  assert.equal(h.outbound.at(-1).message.type, "EBAY_RESEARCH_TAB_OPENED");
+  const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+  assert.equal((manifest.host_permissions || []).some((host) => host.includes("ebay.com")), false);
+});
+
 test("a stale page bridge requests one safe PosterPro page reload when extension runtime is gone", async () => {
   const h = harness();
   await new Promise((resolve) => setTimeout(resolve, 0));

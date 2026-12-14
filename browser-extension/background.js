@@ -744,6 +744,18 @@ async function openLocalMercariSellTab() {
   return { ok: true, marketplace: "mercari", tab_id: tab.id, opened: !existing, url };
 }
 
+async function openEbaySoldSearch(urlValue) {
+  const { posterproDevice, posterproDeviceToken } = await chrome.storage.local.get(["posterproDevice", "posterproDeviceToken"]);
+  if (!posterproDevice?.id || !posterproDeviceToken) return { ok: false, error_code: "BROWSER_NOT_PAIRED" };
+  let url;
+  try { url = new URL(String(urlValue || "")); } catch (_) { return { ok: false, error_code: "EBAY_SEARCH_URL_INVALID" }; }
+  if (url.origin !== "https://www.ebay.com" || url.pathname !== "/sch/i.html"
+    || url.searchParams.get("LH_Sold") !== "1" || url.searchParams.get("LH_Complete") !== "1"
+    || !url.searchParams.get("_nkw")) return { ok: false, error_code: "EBAY_SOLD_SEARCH_REQUIRED" };
+  const tab = await chrome.tabs.create({ url: url.toString(), active: false });
+  return { ok: true, tab_id: tab.id, url: tab.url || url.toString(), activated: false, capture_mode: "operator clipboard only; no page access" };
+}
+
 async function rememberAutomationTab(tabId, remove = false) {
   const normalized = Number(tabId);
   if (!Number.isInteger(normalized) || normalized <= 0) return;
@@ -3317,6 +3329,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     openLocalMercariSellTab()
       .then(sendResponse)
       .catch((error) => sendResponse({ ok: false, marketplace, error_code: "MARKETPLACE_TAB_OPEN_FAILED", error: String(error?.message || error).slice(0, 180) }));
+    return true;
+  }
+
+  if (action === "open_ebay_sold_search") {
+    openEbaySoldSearch(message.url).then(sendResponse).catch((error) => sendResponse({ ok: false, error_code: "EBAY_SEARCH_TAB_OPEN_FAILED", error: String(error?.message || error).slice(0, 180) }));
     return true;
   }
 

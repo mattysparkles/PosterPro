@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, HttpUrl
 from datetime import UTC, datetime
+from urllib.parse import parse_qs, urlencode, urlsplit
 from sqlalchemy.orm import Session
 
 from app.api.schemas import PricingApplyRequest, PricingBulkRequest
@@ -19,12 +20,18 @@ from app.services.pricing_research_service import STALE_PRICING_DAYS, compute_li
 from app.services.canonical_readiness import canonical_listing_readiness
 from app.services.ebay_fitment_research import research_ebay_product_fitment
 from app.services.ebay_service import get_or_refresh_account
+from app.services.ebay_operator_capture import parse_operator_clipboard
+from app.services.pricing_research_service import PricingResearchService
 
 router = APIRouter()
 
 
 class PricingDecisionRequest(BaseModel):
     action: str = Field(min_length=1, max_length=32)
+
+
+class PricingResearchDecisionRequest(BaseModel):
+    action: str = Field(pattern="^KEEP_CURRENT_PRICE$")
 
 
 class PricingEvidenceCapture(BaseModel):
@@ -42,6 +49,13 @@ class PricingEvidenceCapture(BaseModel):
 class PricingCaptureRequest(BaseModel):
     comparables: list[PricingEvidenceCapture] = Field(min_length=1, max_length=100)
     capture_page_url: HttpUrl
+
+
+class PricingClipboardCaptureRequest(BaseModel):
+    capture_page_url: HttpUrl
+    html_fragment: str = Field(default="", max_length=250000)
+    plain_text: str = Field(default="", max_length=250000)
+    operator_attests_sold: bool = False
 
 
 @router.get("/analytics/overview")
@@ -101,28 +115,59 @@ def create_pricing_research_session(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Create a ready-to-open Seller Hub sold search; no scraping or price write occurs."""
+    """Create an ordinary public eBay Sold Items search; no page extraction occurs."""
     listing = db.get(Listing, listing_id)
     if not listing:
         raise HTTPException(status_code=404, detail="Listing not found")
     ensure_user_owns_resource(current_user, listing.user_id)
-    from app.services.ebay_comparable_research import _identity_query
-    query, gtin = _identity_query(listing)
-    if not query and not gtin:
+    specifics = listing.item_specifics if isinstance(listing.item_specifics, dict) else {}
+    source = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
+    normalized = {str(key).strip().casefold(): value for key, value in {**source, **specifics}.items()}
+    def fact(*keys):
+        return next((" ".join(str(normalized.get(key.casefold()) or "").split()) for key in keys if str(normalized.get(key.casefold()) or "").strip()), "")
+    brand = fact("brand", "brand name", "manufacturer")
+    manufacturer = fact("manufacturer", "manufacturer name")
+    model = fact("model", "model number")
+    mpn = fact("mpn", "part number", "manufacturer part number")
+    model = model or mpn
+    gtin = fact("upc", "gtin", "ean", "barcode")
+    identity = {
+        "brand": brand, "manufacturer": manufacturer, "model": model, "mpn": mpn,
+        "gtin": gtin, "capacity": fact("capacity"), "size": fact("size"),
+        "variant": fact("variant"), "generation": fact("generation"),
+        "pack_count": fact("pack count", "pack", "number of items"),
+        "condition": str(listing.condition or "").strip(),
+    }
+    variant = next((identity[key] for key in ("capacity", "size", "variant", "generation", "pack_count") if identity[key]), "")
+    title = " ".join(str(listing.title or "").split())
+    raw_queries = []
+    if gtin: raw_queries.append(("Exact GTIN", gtin))
+    if brand and model: raw_queries.append(("Brand + model", f"{brand} {model}"))
+    if model: raw_queries.append(("Model number", model))
+    if brand and variant: raw_queries.append(("Brand + variant", f"{brand} {variant}"))
+    if title: raw_queries.append(("Product title", title[:120]))
+    queries = []
+    seen_queries = set()
+    for label, value in raw_queries:
+        query = " ".join(value.split())[:120]
+        if query and query.casefold() not in seen_queries:
+            seen_queries.add(query.casefold())
+            queries.append({"label": label, "query": query,
+                "search_url": "https://www.ebay.com/sch/i.html?" + urlencode({"_nkw": query, "LH_Sold": "1", "LH_Complete": "1"})})
+    if not queries:
         raise HTTPException(status_code=409, detail="Add a product title, barcode, brand, or model before opening research.")
-    search = gtin or query
-    from urllib.parse import urlencode
-    url = "https://www.ebay.com/sch/i.html?" + urlencode({"_nkw": search, "LH_Sold": "1", "LH_Complete": "1"})
+    search, url = queries[0]["query"], queries[0]["search_url"]
     job = PricingResearchJob(user_id=current_user.id, listing_id=listing.id, status="READY_FOR_OPERATOR")
     db.add(job); db.flush()
     session = PricingResearchSession(user_id=current_user.id, listing_id=listing.id, job_id=job.id,
-        status="READY", search_query=search, search_url=url, source="ebay_sold_search")
+        status="READY", search_query=search, search_url=url, source="ebay_sold_search",
+        capture_metadata={"search_queries": queries, "product_identity": {**identity, "title": title}})
     db.add(session); db.flush()
     job.session_id = session.id
     db.commit()
     return {"job_id": job.id, "session_id": session.id, "status": session.status,
             "search_query": search, "search_url": url,
-            "capture_guidance": "Use the authorized Seller Hub Product Research interface. Captures submitted through this endpoint are operator supplied and remain unverified until supported by an approved browser capture adapter."}
+            "search_queries": queries, "capture_guidance": "Ordinary eBay Sold Items search. The paired extension opens the search but does not read eBay page content. Select and copy visible result cards, then paste into PosterPro. Clipboard observations are operator attested or unverified, never independently verified."}
 
 
 @router.get("/pricing/research-sessions/{session_id}")
@@ -132,14 +177,161 @@ def get_pricing_research_session(session_id: int, db: Session = Depends(get_db),
         raise HTTPException(status_code=404, detail="Pricing research session not found")
     ensure_user_owns_resource(current_user, session.user_id)
     comps = db.query(PricingResearchComparable).filter_by(session_id=session.id).order_by(PricingResearchComparable.id).all()
-    return {"id": session.id, "listing_id": session.listing_id, "status": session.status,
+    metadata = session.capture_metadata if isinstance(session.capture_metadata, dict) else {}
+    return {"id": session.id, "session_id": session.id, "listing_id": session.listing_id, "status": session.status,
             "search_query": session.search_query, "search_url": session.search_url,
+            "search_queries": metadata.get("search_queries") or [],
+            "product_identity": metadata.get("product_identity") or {},
+            "analysis": metadata.get("analysis"),
+            "analysis_history": metadata.get("analysis_snapshots") or [],
+            "decisions": metadata.get("decisions") or [],
             "created_at": session.created_at.isoformat(), "comparables": [
                 {"id": c.id, "title": c.title, "price": c.price, "shipping_price": c.shipping_price,
                  "currency": c.currency, "condition": c.condition, "sold_date": c.sold_date.isoformat() if c.sold_date else None,
                  "source_url": c.source_url, "evidence_type": c.evidence_type,
                  "verification_status": c.verification_status, "match_confidence": c.match_confidence,
-                 "match_reason": c.match_reason} for c in comps]}
+                 "match_reason": c.match_reason, "evidence_provenance": c.evidence_provenance,
+                 "product_identifiers": c.product_identifiers} for c in comps]}
+
+
+@router.get("/pricing/research-sessions/listing/{listing_id}/latest")
+def get_latest_listing_pricing_research(listing_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    listing = db.get(Listing, listing_id)
+    if not listing:
+        raise HTTPException(status_code=404, detail="Listing not found")
+    ensure_user_owns_resource(current_user, listing.user_id)
+    session = db.query(PricingResearchSession).filter_by(listing_id=listing.id, user_id=current_user.id).order_by(PricingResearchSession.created_at.desc(), PricingResearchSession.id.desc()).first()
+    if not session:
+        return {"session": None}
+    result = get_pricing_research_session(session.id, db, current_user)
+    return {"session": result}
+
+
+@router.post("/pricing/research-sessions/{session_id}/capture-clipboard")
+def capture_pricing_clipboard(session_id: int, payload: PricingClipboardCaptureRequest,
+        db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Structure only the result fragment explicitly copied by the operator."""
+    session = db.get(PricingResearchSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Pricing research session not found")
+    ensure_user_owns_resource(current_user, session.user_id)
+    page = str(payload.capture_page_url)
+    metadata = dict(session.capture_metadata or {})
+    allowed_queries = {" ".join(str(item.get("query") or "").split()).casefold()
+        for item in metadata.get("search_queries", []) if isinstance(item, dict)}
+    if not allowed_queries:
+        allowed_queries = {" ".join(str(session.search_query or "").split()).casefold()}
+    page_parts = urlsplit(page)
+    page_query = " ".join(parse_qs(page_parts.query).get("_nkw", [""])[0].split()).casefold()
+    if (page_parts.scheme != "https" or page_parts.netloc != "www.ebay.com" or page_parts.path != "/sch/i.html"
+        or page_query not in allowed_queries):
+        raise HTTPException(status_code=422, detail="Capture URL must be one of this research session's generated searches.")
+    try:
+        capture = parse_operator_clipboard(payload.html_fragment, payload.plain_text, page)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not capture["comparables"]:
+        raise HTTPException(status_code=422, detail="No eBay item cards with a title, price, and item link were found in the copied selection. Select visible result cards, copy, and paste again.")
+    identity = metadata.get("product_identity") if isinstance(metadata.get("product_identity"), dict) else {}
+    identifiers = {key: str(identity.get(key) or "") for key in ("brand", "model", "mpn", "gtin", "upc", "ean", "manufacturer", "capacity", "size", "variant", "generation", "pack count") if identity.get(key)}
+    created, duplicates, attested, exclusions = 0, 0, 0, 0
+    from datetime import datetime
+    for row in capture["comparables"]:
+        existing = db.query(PricingResearchComparable).filter_by(session_id=session.id, source_record_id=row["source_record_id"]).first()
+        if existing:
+            duplicates += 1
+            continue
+        status = row["page_status_evidence"]
+        attestation_allowed = bool(payload.operator_attests_sold and status == "UNVERIFIED"
+            and row.get("sold_date_text") and not row.get("attestation_block_reason"))
+        if status == "COMPLETED_UNSOLD":
+            verification_status = "COMPLETED_UNSOLD"
+            exclusions += 1
+        elif attestation_allowed:
+            verification_status = "OPERATOR_ATTESTED_SOLD"
+            attested += 1
+        else:
+            verification_status = "UNVERIFIED"
+            exclusions += 1
+        sold_date = None
+        raw_date = row.get("sold_date_text")
+        if raw_date:
+            for fmt in ("%b %d, %Y", "%B %d, %Y", "%m/%d/%Y", "%m/%d/%y", "%m-%d-%Y"):
+                try:
+                    sold_date = datetime.strptime(raw_date.replace(",", ""), fmt.replace(",", ""))
+                    break
+                except ValueError:
+                    continue
+        provenance = {
+            "capture_page_url": page, "capture_method": capture["capture_method"],
+            "capture_hash": capture["capture_hash"], "display_text_hash": row["display_text_hash"],
+            "captured_at": datetime.now(UTC).isoformat(), "operator_id": current_user.id,
+            "operator_attested_sold": bool(attestation_allowed),
+            "attestation_block_reason": row.get("attestation_block_reason"),
+            "status_evidence": row["page_status_evidence"], "sold_date_text": raw_date,
+        }
+        observed_identifiers = {}
+        title_fold = row["title"].casefold()
+        for key, value in identifiers.items():
+            if value and value.casefold() in title_fold:
+                observed_identifiers[key] = value
+        db.add(PricingResearchComparable(
+            session_id=session.id, listing_id=session.listing_id, source_record_id=row["source_record_id"],
+            title=row["title"], price=row["price"], shipping_price=row["shipping_price"], currency=row["currency"],
+            condition=row["condition"], sold_date=sold_date, product_identifiers=observed_identifiers,
+            source_url=row["source_url"], evidence_type="OPERATOR_CLIPBOARD_CAPTURE",
+            verification_status=verification_status, match_confidence=0,
+            match_reason="Awaiting independent product-match scoring by PricingResearchService.", evidence_provenance=provenance))
+        created += 1
+    db.flush()
+    pricing = PricingIntelligenceService().recommend_price(db, session.listing_id)
+    scored_by_id = {}
+    for result_key in ("included_comps", "excluded_comps"):
+        for comp in pricing.get(result_key, []) if isinstance(pricing.get(result_key), list) else []:
+            if comp.get("source_record_id"):
+                scored_by_id[str(comp["source_record_id"])] = comp
+    for comp_row in db.query(PricingResearchComparable).filter_by(session_id=session.id).all():
+        scored = scored_by_id.get(str(comp_row.source_record_id or ""))
+        if scored:
+            comp_row.match_confidence = float(scored.get("relevance_score") or 0)
+            comp_row.match_reason = str(scored.get("reason_excluded") or scored.get("reason_included") or "Scored by PricingResearchService")
+            db.add(comp_row)
+    session = db.get(PricingResearchSession, session_id)
+    metadata = dict(session.capture_metadata or {})
+    snapshot = {"calculation_version": "pricing-research-v2", "generated_at": datetime.now(UTC).isoformat(),
+        "recommendation": pricing, "captured": created, "duplicates": duplicates,
+        "operator_attested_sold": attested, "unverified_or_excluded": exclusions}
+    metadata["analysis"] = snapshot
+    metadata["analysis_snapshots"] = [*(metadata.get("analysis_snapshots") or []), snapshot][-20:]
+    metadata["last_capture"] = {"capture_hash": capture["capture_hash"], "capture_method": capture["capture_method"],
+        "operator_id": current_user.id, "captured_at": snapshot["generated_at"], "parsed_count": capture["parsed_count"],
+        "truncated": capture["truncated"]}
+    session.capture_metadata = metadata
+    session.status = "CAPTURED"
+    session.captured_at = datetime.now(UTC)
+    db.add(session); db.commit()
+    return {"session_id": session.id, "captured": created, "duplicates": duplicates,
+        "operator_attested_sold": attested, "unverified_or_excluded": exclusions,
+        "verification_status": "OPERATOR_ATTESTED_SOLD" if attested else "UNVERIFIED",
+        "recommendation": pricing, "analysis": snapshot}
+
+
+@router.post("/pricing/research-sessions/{session_id}/decision")
+def decide_pricing_research(session_id: int, payload: PricingResearchDecisionRequest,
+        db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    session = db.get(PricingResearchSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Pricing research session not found")
+    ensure_user_owns_resource(current_user, session.user_id)
+    listing = db.get(Listing, session.listing_id)
+    metadata = dict(session.capture_metadata or {})
+    decisions = list(metadata.get("decisions") or [])
+    decisions.append({"action": "KEEP_CURRENT_PRICE", "operator_id": current_user.id,
+        "decided_at": datetime.now(UTC).isoformat(), "current_price": listing.listing_price or listing.suggested_price})
+    metadata["decisions"] = decisions[-50:]
+    session.capture_metadata = metadata
+    db.add(session); db.commit()
+    return {"session_id": session.id, "decision": "KEEP_CURRENT_PRICE", "current_price_preserved": True}
 
 
 @router.post("/pricing/research-sessions/{session_id}/capture")
@@ -278,6 +470,7 @@ def apply_pricing_recommendation(
             price = pricing.get("recommended_price")
         if price is None or float(price) <= 0:
             raise HTTPException(status_code=409, detail="No valid research-supported price is available to apply.")
+    prior_price = listing.listing_price or listing.suggested_price
     listing.suggested_price = price
     listing.listing_price = price
     marketplace_data = dict(listing.marketplace_data or {})
@@ -286,6 +479,20 @@ def apply_pricing_recommendation(
         marketplace_data["manual_price_override_reason"] = reason
     listing.marketplace_data = marketplace_data
     db.add(listing)
+    if payload.research_session_id:
+        session = db.query(PricingResearchSession).filter_by(
+            id=payload.research_session_id, listing_id=listing.id, user_id=current_user.id,
+        ).first()
+        if not session:
+            raise HTTPException(status_code=404, detail="Pricing research session not found for this listing.")
+        research_metadata = dict(session.capture_metadata or {})
+        decisions = list(research_metadata.get("decisions") or [])
+        decisions.append({"action": "APPROVE_PRICE", "operator_id": current_user.id,
+            "decided_at": datetime.now(UTC).isoformat(), "strategy": strategy,
+            "applied_price": price, "prior_price": prior_price})
+        research_metadata["decisions"] = decisions[-50:]
+        session.capture_metadata = research_metadata
+        db.add(session)
     db.commit()
     db.refresh(listing)
     return {

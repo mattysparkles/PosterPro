@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 from app.models.enums import ListingStatus
 from app.models.enums import MarketplaceListingStatus, MarketplaceName
-from app.models.models import Listing, MarketplaceCrosspostJob, MarketplaceListing, ListingRevision, User
+from app.models.models import Listing, MarketplaceCrosspostJob, MarketplaceListing, ListingRevision, PricingResearchComparable, PricingResearchSession, User
 from app.services.listing_ai import ListingAIService
 from app.services.pricing_intelligence_service import PricingIntelligenceService
 from app.services.marketplace_preflight import MarketplacePreflightService
@@ -88,6 +88,30 @@ def test_high_confidence_sold_evidence_flags_severe_underpricing_but_weak_eviden
         {"title": "Possibly related card", "price": 100, "comp_type": "sold", "condition": "Used", "source_marketplace": "ebay"},
     ])
     assert weak["underpricing_risk"]["level"] == "NONE"
+
+
+def test_operator_attested_clipboard_sold_is_distinct_from_verified_market_evidence(db_session):
+    user, listing = _seed_listing(db_session, title="Keurig K-Classic Coffee Maker", category="Coffee Makers", listing_price=20)
+    listing.item_specifics = {"Brand": "Keurig", "Model": "K-Classic"}
+    db_session.flush()
+    session = PricingResearchSession(user_id=user.id, listing_id=listing.id, status="CAPTURED",
+        search_query="Keurig K-Classic", search_url="https://www.ebay.com/sch/i.html?_nkw=Keurig+K-Classic&LH_Sold=1&LH_Complete=1")
+    db_session.add(session)
+    db_session.flush()
+    db_session.add(PricingResearchComparable(
+        session_id=session.id, listing_id=listing.id, source_record_id="123456789012",
+        title="Keurig K-Classic Coffee Maker Used", price=42, shipping_price=8, currency="USD",
+        condition="Used", source_url="https://www.ebay.com/itm/123456789012",
+        evidence_type="OPERATOR_CLIPBOARD_CAPTURE", verification_status="OPERATOR_ATTESTED_SOLD",
+        match_confidence=0, match_reason="Awaiting service scoring", product_identifiers={},
+        evidence_provenance={"capture_method": "operator_clipboard_selection", "operator_attested_sold": True}))
+    db_session.commit()
+    result = PricingResearchService().build_research(db_session, listing)
+    assert result["operator_attested_sold_comp_count"] == 1
+    assert result["verified_sold_comp_count"] == 0
+    comp = next(row for row in result["included_comps"] if row.get("source_record_id") == "123456789012")
+    assert comp["verification_status"] == "OPERATOR_ATTESTED_SOLD"
+    assert result["provenance"] == "operator_attested_sold_comps"
 
 
 def test_underpricing_leave_acknowledges_current_evidence_without_price_change(db_session, monkeypatch):
@@ -269,6 +293,31 @@ def test_seller_research_session_builds_sold_filtered_search_and_persists_unveri
     assert comp.verification_status == "UNVERIFIED"
     assert comp.evidence_provenance["sold_claim"] == "unverified"
     assert db_session.get(PricingResearchSession, prepared["session_id"]).status == "CAPTURED_UNVERIFIED"
+
+
+def test_operator_clipboard_capture_structures_evidence_without_changing_listing_price(db_session):
+    from app.api.intelligence import PricingClipboardCaptureRequest, capture_pricing_clipboard, create_pricing_research_session
+    from app.models.models import PricingResearchComparable, PricingResearchSession
+    user, listing = _seed_listing(db_session, title="Keurig K-Classic Brewer", listing_price=31.50)
+    listing.item_specifics = {"Brand": "Keurig", "Model": "K-Classic"}
+    db_session.commit()
+    prepared = create_pricing_research_session(listing.id, db_session, user)
+    html = """<li class="s-item"><a href="https://www.ebay.com/itm/123456789014">
+      <span class="s-item__title">Keurig K-Classic Brewer</span><span>$48.00</span>
+      <span>Sold Apr 12, 2026</span><span>Used</span></a></li>"""
+    captured = capture_pricing_clipboard(prepared["session_id"], PricingClipboardCaptureRequest(
+        capture_page_url=prepared["search_url"], html_fragment=html, operator_attests_sold=True), db_session, user)
+    comp = db_session.query(PricingResearchComparable).one()
+    db_session.refresh(listing)
+    assert captured["captured"] == 1
+    assert captured["operator_attested_sold"] == 1
+    assert captured["recommendation"]["operator_attested_sold_comp_count"] == 1
+    assert captured["recommendation"]["verified_sold_comp_count"] == 0
+    assert comp.verification_status == "OPERATOR_ATTESTED_SOLD"
+    assert comp.evidence_provenance["capture_method"] == "operator_clipboard_selection"
+    assert comp.source_url == "https://www.ebay.com/itm/123456789014"
+    assert listing.listing_price == 31.50
+    assert db_session.get(PricingResearchSession, prepared["session_id"]).capture_metadata["analysis_snapshots"]
 
 
 def test_pricing_research_capture_rejects_non_ebay_item_link(db_session):

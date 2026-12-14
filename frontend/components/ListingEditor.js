@@ -10,7 +10,7 @@ import Input from "./ui/input";
 import Select from "./ui/select";
 import Textarea from "./ui/textarea";
 import Checkbox from "./ui/checkbox";
-import { toPublicImageUrl, searchEbayCategories, browseEbayCategories, fetchOptionPresets, fetchListingVariants, saveListingVariants, createPricingResearchSession, capturePricingResearch } from "../lib/api";
+import { toPublicImageUrl, searchEbayCategories, browseEbayCategories, fetchOptionPresets, fetchListingVariants, saveListingVariants, createPricingResearchSession, capturePricingResearchClipboard, fetchPricingResearchSession, fetchLatestPricingResearchForListing, decidePricingResearchSession } from "../lib/api";
 import { formatPosterProDate } from "../lib/dateTime";
 
 const PLATFORM_OPTIONS = [
@@ -408,12 +408,28 @@ export default function ListingEditor({
   const [pricingDecisionMessage, setPricingDecisionMessage] = useState("");
   const [researchSession, setResearchSession] = useState(null);
   const [researchSessionBusy, setResearchSessionBusy] = useState(false);
-  const [researchCaptureJson, setResearchCaptureJson] = useState("");
+  const [researchClipboard, setResearchClipboard] = useState({ html_fragment: "", plain_text: "" });
+  const [researchAttestsSold, setResearchAttestsSold] = useState(false);
+  const [researchAnalysis, setResearchAnalysis] = useState(null);
+  const [researchCaptureBusy, setResearchCaptureBusy] = useState(false);
+  const [showResearchComparables, setShowResearchComparables] = useState(true);
+  const [showResearchExclusions, setShowResearchExclusions] = useState(false);
   const [researchCaptureMessage, setResearchCaptureMessage] = useState("");
+  const [selectedResearchUrl, setSelectedResearchUrl] = useState("");
   // Do not reset an explicit operator selection when the compact catalog
   // refreshes and returns a stale summary row; the PATCH response is the
   // authoritative value for this open editor.
   useEffect(() => setConditionValue(listing.condition || ""), [listing.id]);
+  useEffect(() => {
+    let current = true;
+    fetchLatestPricingResearchForListing(listing.id).then((result) => {
+      if (!current || !result?.session) return;
+      setResearchSession(result.session);
+      setResearchAnalysis(result.session.analysis?.recommendation || null);
+      setSelectedResearchUrl(result.session.search_url || "");
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [listing.id]);
   const persistCondition = async (value) => {
     setConditionValue(value);
     try { await onSave(listing.id, { condition: value }); }
@@ -439,7 +455,25 @@ export default function ListingEditor({
     try {
       const result = await createPricingResearchSession(listing.id);
       setResearchSession(result);
-      window.open(result.search_url, "_blank", "noopener,noreferrer");
+      setSelectedResearchUrl(result.search_url);
+      setResearchAnalysis(null);
+      setResearchClipboard({ html_fragment: "", plain_text: "" });
+      let extensionResult = null;
+      const handleExtensionOpen = (event) => {
+        const message = event.data || {};
+        if (event.source !== window || event.origin !== window.location.origin
+          || message.source !== "posterpro-extension" || message.type !== "EBAY_RESEARCH_TAB_OPENED") return;
+        extensionResult = message;
+      };
+      window.addEventListener("message", handleExtensionOpen);
+      window.postMessage({ source: "posterpro-settings", type: "OPEN_EBAY_SOLD_RESEARCH", search_url: result.search_url }, window.location.origin);
+      await new Promise((resolve) => window.setTimeout(resolve, 700));
+      window.removeEventListener("message", handleExtensionOpen);
+      setResearchCaptureMessage(extensionResult?.ok
+        ? "Opened in a background tab in the paired browser, leaving your current tab focused. Sign in normally if prompted, then select visible result cards, copy, and paste below. PosterPro does not read the eBay page."
+        : extensionResult?.error_code === "BROWSER_NOT_PAIRED"
+          ? "This browser is not paired. Use a query link below to open eBay in your browser, or pair this browser in Settings first."
+          : "The browser extension did not confirm the new tab. Use a query link below to open the eBay search. PosterPro does not read the eBay page.");
     } catch (error) {
       setResearchSession({ error: error?.message || "Could not create the eBay research session." });
     } finally { setResearchSessionBusy(false); }
@@ -447,13 +481,31 @@ export default function ListingEditor({
   const saveResearchCapture = async () => {
     if (!researchSession?.session_id) return;
     setResearchCaptureMessage("");
+    setResearchCaptureBusy(true);
     try {
-      const payload = JSON.parse(researchCaptureJson);
-      const result = await capturePricingResearch(researchSession.session_id, payload);
-      setResearchCaptureMessage(`${result.captured} observation(s) saved as UNVERIFIED. They do not affect your price or count as sold comparables.`);
+      const result = await capturePricingResearchClipboard(researchSession.session_id, {
+        capture_page_url: selectedResearchUrl || researchSession.search_url,
+        html_fragment: researchClipboard.html_fragment,
+        plain_text: researchClipboard.plain_text,
+        operator_attests_sold: researchAttestsSold,
+      });
+      const refreshed = await fetchPricingResearchSession(researchSession.session_id);
+      setResearchSession(refreshed);
+      setResearchAnalysis(result.recommendation || refreshed.analysis?.recommendation || null);
+      setResearchCaptureMessage(`${result.captured} new comparable(s) · ${result.operator_attested_sold} operator-attested sold · ${result.unverified_or_excluded} unverified/excluded · ${result.duplicates} duplicate(s). Listing price unchanged.`);
+      setResearchClipboard({ html_fragment: "", plain_text: "" });
+      await onRefreshPricing?.(listing.id);
     } catch (error) {
-      setResearchCaptureMessage(error?.message || "Enter a valid capture JSON object and try again.");
-    }
+      setResearchCaptureMessage(error?.message || "No cards were structured. Select visible result cards in the browser, copy, and paste here.");
+    } finally { setResearchCaptureBusy(false); }
+  };
+  const keepCurrentResearchPrice = async () => {
+    try {
+      await decidePricingResearchSession(researchSession.session_id, "KEEP_CURRENT_PRICE");
+      const refreshed = await fetchPricingResearchSession(researchSession.session_id);
+      setResearchSession(refreshed);
+      setResearchCaptureMessage("Current operator price retained. Decision saved to this research session.");
+    } catch (error) { setResearchCaptureMessage(error?.message || "Could not save the price decision."); }
   };
   const router = useRouter();
   const requiresApproval = workflowPreferences?.review_before_publish ?? true;
@@ -1526,17 +1578,24 @@ export default function ListingEditor({
             {pricingAnalysis.external_research_error ? <p role="alert" className="mt-1 text-red-700">{pricingAnalysis.external_research_error}</p> : null}
           </div>
         ) : null}
-        <div className="mt-3 rounded-[12px] border border-[#d0d5dd] bg-white p-3 text-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div><p className="font-semibold text-[#101828]">eBay Seller Hub sold research</p><p className="text-[#667085]">Open a targeted completed and sold search in your authorized browser session. Captured entries remain unverified until a trusted capture adapter confirms them.</p></div>
-            <Button type="button" variant="outline" disabled={researchSessionBusy} onClick={openSellerResearch}>{researchSessionBusy ? "Preparing…" : "RESEARCH PRICE"}</Button>
+      <div className="mt-3 rounded-[12px] border border-[#d0d5dd] bg-white p-3 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+            <div><p className="font-semibold text-[#101828]">eBay Sold Items research</p><p className="text-[#667085]">Ordinary eBay search; no Seller Hub required. The paired extension opens the search but does not access eBay page content.</p></div>
+            <div className="flex gap-2"><Button type="button" variant="outline" disabled={researchSessionBusy} onClick={openSellerResearch}>{researchSessionBusy ? "Preparing…" : researchSession ? "REFRESH RESEARCH" : "RESEARCH EBAY SOLD PRICES"}</Button></div>
           </div>
-          {researchSession?.search_url ? <p className="mt-2 text-xs text-[#475467]">Session #{researchSession.session_id} · query: {researchSession.search_query} · <a className="underline" href={researchSession.search_url} target="_blank" rel="noreferrer">Open sold search</a></p> : null}
+          {researchSession?.search_url ? <div className="mt-2 space-y-1 text-xs text-[#475467]"><p>Session #{researchSession.session_id} · choose an exact-first query:</p>{(researchSession.search_queries?.length ? researchSession.search_queries : [{label:"Sold search",query:researchSession.search_query,search_url:researchSession.search_url}]).map((item,index)=><label key={`${item.query}-${index}`} className="flex items-center gap-2"><input type="radio" checked={(selectedResearchUrl || researchSession.search_url)===item.search_url} onChange={()=>setSelectedResearchUrl(item.search_url)} /><a className="underline" href={item.search_url} target="_blank" rel="noreferrer">{item.label}: {item.query}</a></label>)}</div> : null}
           {researchSession?.error ? <p role="alert" className="mt-2 text-xs text-red-700">{researchSession.error}</p> : null}
           {researchSession?.session_id ? <div className="mt-3 space-y-2">
-            <label className="block text-xs font-medium text-[#344054]" htmlFor="pricing-research-capture">Operator capture JSON · includes source item URL, price, shipping, condition, and sold date</label>
-            <textarea id="pricing-research-capture" className="min-h-28 w-full rounded-lg border border-[#d0d5dd] p-2 font-mono text-xs" value={researchCaptureJson} onChange={(event) => setResearchCaptureJson(event.target.value)} placeholder={'{"capture_page_url":"https://www.ebay.com/sch/...","comparables":[{"title":"...","price":25,"source_url":"https://www.ebay.com/itm/...","sold_date":"2026-12-01T00:00:00Z"}]}'} />
-            <div className="flex flex-wrap items-center gap-3"><Button type="button" size="sm" variant="outline" onClick={saveResearchCapture}>SAVE UNVERIFIED OBSERVATIONS</Button>{researchCaptureMessage ? <span role="status" className="text-xs text-[#475467]">{researchCaptureMessage}</span> : null}</div>
+            <label className="block text-xs font-medium text-[#344054]" htmlFor="pricing-research-clipboard">Select the visible sold result cards in the eBay tab, copy, then paste them here. PosterPro structures the pasted selection; it does not scrape or read the eBay page.</label>
+            <textarea id="pricing-research-clipboard" className="min-h-24 w-full rounded-lg border border-[#d0d5dd] p-2 text-xs" value={researchClipboard.plain_text} onPaste={(event)=>{event.preventDefault();const html=event.clipboardData?.getData("text/html")||"";const text=event.clipboardData?.getData("text/plain")||"";setResearchClipboard({html_fragment:html,plain_text:text});}} onChange={(event)=>setResearchClipboard((prior)=>({...prior,plain_text:event.target.value}))} placeholder="Paste copied visible result cards here. Do not type JSON." />
+            <label className="flex items-start gap-2 text-xs text-[#475467]"><input type="checkbox" checked={researchAttestsSold} onChange={(event)=>setResearchAttestsSold(event.target.checked)} /><span>I reviewed these copied rows and attest that each eligible result is sold, product matched, and the displayed price is the transaction amount. Rows showing Best Offer accepted or without a sale date remain unverified.</span></label>
+            <div className="flex flex-wrap items-center gap-2"><Button type="button" size="sm" disabled={researchCaptureBusy || (!researchClipboard.html_fragment && !researchClipboard.plain_text)} onClick={saveResearchCapture}>{researchCaptureBusy ? "CAPTURING…" : "CAPTURE RESULTS"}</Button>{researchCaptureMessage ? <span role="status" className="text-xs text-[#475467]">{researchCaptureMessage}</span> : null}</div>
+            {researchAnalysis ? <div className="mt-3 rounded-lg border bg-slate-50 p-3"><p className="font-semibold">{researchAnalysis.recommendation_eligible ? `Research recommendation: $${researchAnalysis.recommended_price}` : "No supported price recommendation"}</p><p className="mt-1 text-xs text-slate-600">Current price: ${researchAnalysis.current_price ?? listing.listing_price ?? listing.suggested_price ?? "—"} · verified sold: {researchAnalysis.verified_sold_comp_count ?? 0} · operator-attested sold: {researchAnalysis.operator_attested_sold_comp_count ?? 0} · active asking: {researchAnalysis.active_comp_count_used ?? 0} · confidence: {Math.round((researchAnalysis.price_confidence || 0)*100)}%</p>
+              <div className="mt-2 flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={!researchAnalysis.recommendation_eligible || !researchAnalysis.quick_sale_price} onClick={()=>onApplyPricing?.(listing.id,{strategy:"quick_sale",research_session_id:researchSession.session_id})}>APPROVE QUICK SALE ${researchAnalysis.quick_sale_price ?? "—"}</Button><Button size="sm" disabled={!researchAnalysis.recommendation_eligible || !researchAnalysis.recommended_price} onClick={()=>onApplyPricing?.(listing.id,{strategy:"recommended",research_session_id:researchSession.session_id})}>APPROVE MARKET PRICE ${researchAnalysis.recommended_price ?? "—"}</Button><Button size="sm" variant="outline" disabled={!researchAnalysis.recommendation_eligible || !researchAnalysis.stretch_price} onClick={()=>onApplyPricing?.(listing.id,{strategy:"stretch",research_session_id:researchSession.session_id})}>APPROVE MAXIMUM RETURN ${researchAnalysis.stretch_price ?? "—"}</Button><Button size="sm" variant="outline" onClick={keepCurrentResearchPrice}>KEEP CURRENT PRICE</Button></div>
+              <div className="mt-2 flex gap-2"><Button size="sm" variant="ghost" onClick={()=>setShowResearchComparables((value)=>!value)}>VIEW COMPARABLES</Button><Button size="sm" variant="ghost" onClick={()=>setShowResearchExclusions((value)=>!value)}>REVIEW EXCLUSIONS ({researchAnalysis.excluded_comps?.length || 0})</Button></div>
+              {showResearchComparables ? <div className="mt-2 space-y-1">{(researchAnalysis.included_comps || []).map((comp,index)=><p key={`${comp.source_record_id||comp.source_url}-${index}`} className="text-xs"><a className="underline" href={comp.source_url} target="_blank" rel="noreferrer">{comp.title}</a> · ${comp.price} + ${comp.shipping_price ?? "?"} shipping · {comp.condition || "condition unknown"} · {comp.verification_status || comp.comp_type} · match {Math.round((comp.relevance_score||0)*100)}%</p>)}</div> : null}
+              {showResearchExclusions ? <div className="mt-2 space-y-1">{(researchAnalysis.excluded_comps || []).map((comp,index)=><p key={`${comp.source_record_id||comp.source_url}-${index}`} className="text-xs text-amber-800">{comp.title} · {comp.reason_excluded || "excluded"} · {comp.verification_status || comp.comp_type}</p>)}</div> : null}
+            </div> : null}
           </div> : null}
         </div>
         <div className="mt-4 grid gap-3 md:grid-cols-3">
