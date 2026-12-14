@@ -242,6 +242,10 @@ function normalizeListingForm(listing) {
       shipping_service: listing?.shipping_profile?.mercari?.shipping_service || '',
       category_path: listing?.shipping_profile?.mercari?.category_path || '',
       category_status: listing?.shipping_profile?.mercari?.category_status || 'unverified',
+      category_id: listing?.shipping_profile?.mercari?.category_id || '',
+      category_key: listing?.shipping_profile?.mercari?.category_key || '',
+      category_source_namespace: listing?.shipping_profile?.mercari?.category_source_namespace || '',
+      category_version_id: listing?.shipping_profile?.mercari?.category_version_id || '',
       condition: listing?.shipping_profile?.mercari?.condition || listing?.condition || '',
     },
     needs_review: listing?.needs_review ?? true,
@@ -671,7 +675,8 @@ export default function ListingWorkspacePage() {
       `Description: ${variantMarketplace === 'mercari' ? variantDraft : form.description || '(missing)'}`,
       `Brand: ${specifics.Brand || specifics.brand || '(not recorded)'}`,
       `Manufacturer part/model: ${specifics.MPN || specifics['Manufacturer Part Number'] || specifics.Model || '(not recorded)'}`,
-      'Category: Select and verify manually in Mercari; PosterPro has not validated a Mercari taxonomy choice.',
+      `Category: ${form.mercari_shipping?.category_path || 'Select and verify the exact category manually in Mercari.'}`,
+      form.mercari_shipping?.category_path ? `Category reference: ${form.mercari_shipping?.category_source_namespace || 'source unknown'} · ${form.mercari_shipping?.category_version_id || 'version unknown'} · source ID ${form.mercari_shipping?.category_id || 'not supplied'}. Confirm that exact path in the current Mercari form; this reference is not a browser category ID or live verification.` : 'PosterPro has not validated a Mercari taxonomy choice.',
       'Photos: Select reviewed publishable product photos manually. Exclude Slate artwork, QR labels, and internal reference images.',
       'Shipping: Choose a supported Mercari option manually using confirmed packed measurements. Do not guess weight or dimensions.',
       'Before publishing: verify physical item identity, condition, category, required specifics, price evidence, and stock availability.',
@@ -924,6 +929,7 @@ export default function ListingWorkspacePage() {
       package_weight_unit: unit || null,
           shipping_saved_at: new Date().toISOString(),
           shipping_data_provenance: 'operator_confirmed_or_reviewed',
+          category_selection_provenance: form.mercari_shipping?.category_path ? 'operator_selected_reference_requires_live_form_confirmation' : null,
         },
       };
       const saved = await updateListing(listing.id, { expected_updated_at: listing.updated_at, shipping_profile });
@@ -1683,10 +1689,10 @@ export default function ListingWorkspacePage() {
                                 <Input value={form.mercari_shipping?.shipping_service || ''} onChange={(event) => setForm((current) => ({ ...current, mercari_shipping: { ...current.mercari_shipping, shipping_service: event.target.value } }))} placeholder="Use a supported destination option" />
                               </label>
                               <div className="space-y-2 text-xs font-medium text-[#475467] sm:col-span-2">
-                                <label className="block">Mercari category lookup · imported references are not proof of current availability</label>
+                                <label className="block">Mercari category lookup · selected reference is passed into form preparation; confirm the exact path in Mercari</label>
                                 <div className="flex gap-2"><Input value={mercariCategoryQuery} onChange={(event) => setMercariCategoryQuery(event.target.value)} placeholder={form.title || 'Search saved category references'} /><Button type="button" size="sm" variant="outline" onClick={lookupMercariCategories}>Search</Button></div>
-                                {form.mercari_shipping?.category_path ? <p>Saved path: <span className="font-semibold">{form.mercari_shipping.category_path}</span> · {form.mercari_shipping.category_status || 'unverified'}</p> : null}
-                                {mercariCategoryResults.length ? <div className="max-h-44 space-y-1 overflow-auto rounded border bg-white p-2">{mercariCategoryResults.map((candidate) => <button type="button" key={candidate.category_key} onClick={() => setForm((current) => ({ ...current, mercari_shipping: { ...current.mercari_shipping, category_path: candidate.full_path, category_id: candidate.source_category_id, category_key: candidate.category_key, category_status: candidate.verification_status, category_leaf_status: candidate.leaf_status } }))} className="block w-full rounded px-2 py-1 text-left hover:bg-blue-50"><span className="block">{candidate.full_path}</span><span className="text-[10px]">{candidate.verification_status} · leaf: {candidate.leaf_status} · {candidate.version_id}</span></button>)}</div> : null}
+                                {form.mercari_shipping?.category_path ? <p>Selected or saved reference path: <span className="font-semibold">{form.mercari_shipping.category_path}</span> · {form.mercari_shipping.category_status || 'unverified'} · live form confirmation required</p> : null}
+                                {mercariCategoryResults.length ? <div className="max-h-44 space-y-1 overflow-auto rounded border bg-white p-2">{mercariCategoryResults.map((candidate) => <button type="button" key={candidate.category_key} onClick={() => setForm((current) => ({ ...current, mercari_shipping: { ...current.mercari_shipping, category_path: candidate.full_path, category_id: candidate.source_category_id, category_key: candidate.category_key, category_source_namespace: candidate.source_namespace, category_version_id: candidate.version_id, category_status: candidate.verification_status, category_leaf_status: candidate.leaf_status } }))} className="block w-full rounded px-2 py-1 text-left hover:bg-blue-50"><span className="block">{candidate.full_path}</span><span className="text-[10px]">{candidate.verification_status} · leaf: {candidate.leaf_status} · {candidate.version_id}</span></button>)}</div> : null}
                               </div>
                               <label className="space-y-1 text-xs font-medium text-[#475467]">Mercari condition
                                 <Select value={form.mercari_shipping?.condition || ''} onChange={(event) => setForm((current) => ({ ...current, mercari_shipping: { ...current.mercari_shipping, condition: event.target.value } }))}><option value="">Review condition</option>{CONDITION_OPTIONS.map((option) => <option key={option} value={option}>{option}</option>)}</Select>

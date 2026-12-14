@@ -67,6 +67,7 @@ from app.services.process_notifications import create_process_notification
 from app.services.intake_slate import IntakeSlateService
 from app.services.ai_guard import release_waiting_for_reset, recover_stale_reservations
 from app.services.vine_import_service import VineImportService, VINE_IMAGE_BACKFILL_CUTOFF
+from app.services.vine_image_recovery import mark_listing_image_recovery_attention
 from app.services.canonical_readiness import canonical_listing_readiness, _is_vine_pricing_blocker
 from app.services.ebay_service import EbayIntegrationError, EbaySellerRestrictedError, end_ebay_listing, get_active_ebay_listings, sync_ebay_active_listings, hydrate_ebay_history_media, revise_ebay_listing
 from app.services.ebay_taxonomy import resolve_local_category, category_by_id, semantic_guard_flags
@@ -732,6 +733,8 @@ def submit_vine_image_recovery_request(job_id: int) -> dict[str, Any]:
             job.status = "pending" if job.attempts < 4 else "manual_review_required"
             job.last_error = str(exc)[:500]
             job.next_attempt_at = datetime.utcnow() + timedelta(minutes=min(60, 5 * (2 ** max(0, job.attempts - 1))))
+            if job.status == "manual_review_required":
+                mark_listing_image_recovery_attention(db, job, job.last_error)
             db.commit()
             return {"status": job.status, "error": job.last_error}
 
@@ -843,12 +846,16 @@ def poll_vine_image_recovery_job(job_id: int) -> dict[str, Any]:
             job.status = "review_required" if candidates else "manual_review_required"
             job.last_error = None if candidates else "no usable product gallery candidates; manual acquisition required"
             job.completed_at = datetime.utcnow()
+            if not candidates:
+                mark_listing_image_recovery_attention(db, job, job.last_error)
             db.commit()
             return {"status": job.status, "candidate_count": len(candidates)}
         except Exception as exc:
             job.last_error = str(exc)[:500]
             job.status = "pending" if job.attempts < 4 else "manual_review_required"
             job.next_attempt_at = datetime.utcnow() + timedelta(minutes=min(60, 5 * (2 ** max(0, job.attempts - 1))))
+            if job.status == "manual_review_required":
+                mark_listing_image_recovery_attention(db, job, job.last_error)
             db.commit()
             return {"status": job.status, "error": job.last_error}
 

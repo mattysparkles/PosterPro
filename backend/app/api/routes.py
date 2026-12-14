@@ -276,6 +276,7 @@ def _listing_bucket_expression():
         # Needs Attention; the current lifecycle state is the discriminator.
         (and_(Listing.processing_state.in_(["needs_attention", "blocked"]), Listing.needs_review.is_(False)), "needs_attention"),
         (and_(Listing.processing_state.in_(["processing", "pending", "queued", "enriching", "source_enrichment", "image_enrichment", "category_resolution", "title_generation", "description_generation", "quality_validation"]), Listing.needs_review.is_(False), Listing.restricted_review_required.is_(False)), "processing"),
+        (and_(Listing.source_type == "amazon_vine", or_(Listing.needs_review.is_(True), Listing.source_metadata["vine_ready_for_approval"].as_boolean().is_(True)), Listing.source_metadata["operator_approved_at"].as_string().is_(None)), "review"),
         (generic_caption, "needs_attention"),
         (or_(Listing.restricted_review_required.is_(True), Listing.needs_review.is_(True)), "review"),
         (and_(
@@ -1206,7 +1207,7 @@ def _serialize_listing_summary(listing: Listing) -> dict:
         if isinstance(value, dict):
             base[key] = {
                 field: value[field]
-                for field in ("queue", "publishable", "destination_publishable", "review_required", "blocking_reasons", "blockers", "warnings", "status", "actual_image_count")
+                for field in ("queue", "publishable", "publication_ready", "human_review_ready", "destination_publishable", "review_required", "blocking_reasons", "blockers", "warnings", "status", "actual_image_count")
                 if field in value
             }
     return base
@@ -1484,13 +1485,16 @@ def _approve_listing_for_user(
 
     preferences = _workflow_preferences(current_user)
     results: list[dict] = []
-    should_auto_queue = (preferences.get("auto_publish_after_approval") if queue_automatically is None else queue_automatically) and publish_ready
+    # Human approval is a local lifecycle decision. Publishing always uses
+    # the separate explicit queue-and-confirm action, even when an older
+    # preference record still enables automatic publishing.
+    should_auto_queue = False
     if should_auto_queue:
         results = queue_publish(db, listing.id, ready_markets)
         db.refresh(listing)
     return {
         "listing": _serialize_listing_response(listing),
-        "auto_publish_after_approval": bool(preferences.get("auto_publish_after_approval")),
+        "auto_publish_after_approval": False,
         "approval_publishable": publish_ready,
         "approval_blockers": blockers_by_market,
         "results": results,
@@ -1754,6 +1758,10 @@ def _start_batch_pipeline(db: Session, batch: StorageUnitBatch) -> str | None:
 class AutonomousToggleRequest(BaseModel):
     enabled: bool | None = None
     crosspost_enabled: bool | None = None
+
+
+class VineImageRecoveryEnqueueRequest(BaseModel):
+    listing_ids: list[int]
 
 
 class DashboardOperatorCommandRequest(BaseModel):
@@ -2334,9 +2342,9 @@ def get_listings(
     if multi_queue:
         queue_filters = []
 
-    # Review membership is computed from fresh destination preflight, not the
-    # legacy needs_review bit. Do not narrow the candidate query by that bit:
-    # completed records without it may qualify, while flagged rows may fail.
+    # Review membership is computed by the shared lifecycle classifier. Vine
+    # products with a durable review marker remain visible even when they have
+    # publication blockers; non-Vine products retain the stricter contract.
 
     if queue_filters:
         statement = statement.where(*queue_filters)
@@ -2732,6 +2740,30 @@ def get_listing_selection_financials(
         "net_proceeds": None,
         "marketplace": resolved_market or None,
     }
+
+
+@router.post("/listings/vine/image-recovery/enqueue")
+def enqueue_vine_listing_image_recovery(
+    payload: VineImageRecoveryEnqueueRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Queue a small retry set after reusing any matching local media."""
+    listing_ids = list(dict.fromkeys(int(value) for value in (payload.listing_ids or []) if int(value) > 0))
+    if not listing_ids:
+        raise HTTPException(status_code=400, detail="Select at least one Vine listing.")
+    if len(listing_ids) > 25:
+        raise HTTPException(status_code=400, detail="Image recovery is limited to 25 listings per request.")
+    owned = db.execute(select(Listing.id).where(
+        Listing.id.in_(listing_ids), Listing.user_id == current_user.id, Listing.source_type == "amazon_vine",
+    )).scalars().all()
+    if set(owned) != set(listing_ids):
+        raise HTTPException(status_code=404, detail="One or more selected Vine listings are unavailable.")
+    result = vine_import_service.enqueue_missing_vine_image_recovery_jobs(
+        db, user_id=current_user.id, listing_ids=listing_ids, include_archived=False, limit=25,
+    )
+    db.commit()
+    return {**result, "listing_ids": listing_ids, "batch_limit": 25}
 
 
 @router.post("/listings/vine/backfill-images")

@@ -12,9 +12,32 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.services.image_quality import MAX_IMAGE_BYTES, validate_image_file
-from app.models.models import VineImageRecoveryJob
+from app.models.models import Listing, VineImageRecoveryJob
 
 MAX_ATTEMPTS = 4
+
+
+def mark_listing_image_recovery_attention(db: Session, job: VineImageRecoveryJob, reason: str) -> None:
+    """Leave a durable, operator-visible reason when bounded recovery ends."""
+    if not job.listing_id:
+        return
+    listing = db.execute(select(Listing).where(
+        Listing.id == job.listing_id,
+        Listing.user_id == job.user_id,
+        Listing.source_type == "amazon_vine",
+    )).scalar_one_or_none()
+    if listing is None or listing.sold_at is not None or int(listing.quantity or 0) <= 0:
+        return
+    if str(getattr(listing.status, "value", listing.status) or "").lower() in {"published", "posted", "archived", "sold"}:
+        return
+    clean_reason = " ".join(str(reason or "Image recovery needs operator review").split())[:500]
+    listing.processing_state = "needs_attention"
+    listing.processing_stage = "image_enrichment"
+    listing.processing_error_stage = "image_enrichment"
+    listing.processing_next_retry_at = None
+    listing.processing_blocking_reason = f"Vine image recovery needs operator attention: {clean_reason}"
+    listing.processing_last_error = clean_reason
+    db.add(listing)
 
 
 def enqueue_recovery(db: Session, *, user_id: int, asin: str | None, title_hint: str | None = None, listing_id: int | None = None) -> VineImageRecoveryJob:

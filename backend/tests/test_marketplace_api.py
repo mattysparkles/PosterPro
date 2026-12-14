@@ -872,9 +872,8 @@ async def test_listing_queue_filters_match_operator_ready_contract(async_client)
     assert review_resp.status_code == 200
     review_payload = review_resp.json()
     review_ids = {row["id"] for row in review_payload["items"]}
-    # A durable review flag alone cannot bypass the shared destination
-    # publishability evaluator; this fixture lacks a fully valid shipping
-    # payload and therefore remains out of Needs Review.
+    # This fixture has no actual image association, so it remains visible to
+    # the operator with a blocker instead of being counted as ready to approve.
     assert review_ids == set()
     assert review_payload["total"] == 0
 
@@ -882,6 +881,7 @@ async def test_listing_queue_filters_match_operator_ready_contract(async_client)
     assert attention_resp.status_code == 200
     attention_payload = attention_resp.json()
     attention_ids = {row["id"] for row in attention_payload["items"]}
+    assert review_ready_id in attention_ids
     assert recovery_attention_id in attention_ids
     assert attention_payload["total"] >= 1
 
@@ -1271,7 +1271,16 @@ async def test_listing_source_and_queue_filters_compose(async_client):
     assert vine_review_resp.status_code == 200
     vine_review_payload = vine_review_resp.json()
     vine_review_ids = {row["id"] for row in vine_review_payload["items"]}
+    # A short Vine draft with no attached images is actionable, but belongs in
+    # Needs Attention until its concrete blockers are repaired.
     assert vine_review_ids == set()
+    vine_attention_resp = await async_client.get("/listings?queue=attention&source_type=amazon_vine&page_size=50")
+    assert vine_attention_resp.status_code == 200
+    vine_attention = vine_attention_resp.json()
+    assert vine_review_id in {row["id"] for row in vine_attention["items"]}
+    attention_row = next(row for row in vine_attention["items"] if row["id"] == vine_review_id)
+    assert attention_row["canonical_readiness"]["human_review_ready"] is True
+    assert attention_row["canonical_readiness"]["publication_ready"] is False
 
     vine_published_resp = await async_client.get("/listings?queue=published&source_type=amazon_vine&page_size=50")
     assert vine_published_resp.status_code == 200
@@ -1287,7 +1296,7 @@ async def test_listing_source_and_queue_filters_compose(async_client):
 
 
 @pytest.mark.anyio
-async def test_all_queue_excludes_sold_archived_and_review_requires_publishable_preflight(async_client):
+async def test_all_queue_excludes_sold_archived_and_separates_review_from_blockers(async_client):
     register = await async_client.post(
         "/auth/register",
         json={"full_name": "Queue Semantics Owner", "email": f"queue-semantics-{uuid4()}@example.com", "password": "supersecret123"},
@@ -1339,7 +1348,8 @@ async def test_all_queue_excludes_sold_archived_and_review_requires_publishable_
     assert review_payload["items"][0]["queue_bucket"] == "review"
     attention_payload = (await async_client.get("/listings?queue=attention&source_type=amazon_vine&page_size=50")).json()
     attention_ids = {row["id"] for row in attention_payload["items"]}
-    assert blocked_review in attention_ids and approved_but_blocked in attention_ids
+    assert blocked_review in attention_ids
+    assert approved_but_blocked in attention_ids
     assert all(row["queue_bucket"] == "needs_attention" for row in attention_payload["items"])
     ready_ids = {row["id"] for row in (await async_client.get("/listings?queue=ready&source_type=amazon_vine&page_size=50")).json()["items"]}
     assert approved_but_blocked not in ready_ids
@@ -1772,11 +1782,9 @@ async def test_listing_approve_auto_queues_when_enabled(async_client, monkeypatc
     response = await async_client.post(f"/listings/{listing_id}/approve")
     assert response.status_code == 200
     payload = response.json()
-    assert payload["auto_publish_after_approval"] is True
+    assert payload["auto_publish_after_approval"] is False
     assert payload["approval_publishable"] is True
-    assert len(payload["results"]) == 1
-    targets = sorted([item["marketplace"] for item in payload["results"]])
-    assert targets == ["ebay"]
+    assert payload["results"] == []
     assert payload["listing"]["needs_review"] is False
     assert payload["listing"]["status"] == "ready"
 

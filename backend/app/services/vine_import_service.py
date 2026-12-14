@@ -4,6 +4,7 @@ import csv
 import io
 import hashlib
 import json
+import logging
 import math
 import re
 from difflib import SequenceMatcher
@@ -15,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.enums import ListingStatus, MarketplaceName
-from app.models.models import Listing, ListingProcessingEvent, ProductMediaCache, VineImageRecoveryJob, VineImportBatch, VineImportItem, User
+from app.models.models import Image, Listing, ListingProcessingEvent, ProductMediaCache, VineImageRecoveryJob, VineImportBatch, VineImportItem, User
 from app.services.category_rules import is_source_noise_category, suggest_category_from_text
 from app.services.automation_bridge import submit_bridge_job, wait_for_bridge_job
 from app.services.amazon_media import AmazonProductMediaProvider, _normalize_dimension_facts
@@ -35,6 +36,7 @@ from app.services.canonical_readiness import canonical_listing_readiness, _is_vi
 from app.services.ebay_taxonomy import category_by_id, closest_local_category, resolve_local_category, validate_listing_category
 
 VINE_IMAGE_BACKFILL_CUTOFF = date(2026, 6, 15)
+logger = logging.getLogger(__name__)
 
 
 def _vine_local_taxonomy_available(db: Session) -> bool:
@@ -955,12 +957,19 @@ class VineImportService:
             # ``fetch_media_first`` flag controls the bridge/media retry below;
             # it must not silently discard the discovery response (facts,
             # images, and provenance) returned by the existing provider.
+            cached_urls = self._lookup_cached_media_urls(
+                db,
+                item.asin,
+                media_asset_ids=item.media_asset_ids_json if isinstance(item.media_asset_ids_json, list) else [],
+                user_id=item.user_id,
+            )
             try:
-                result = discovery.discover_for_vine_item(
-                    asin=item.asin,
-                    product_name=item.product_name,
-                    manual_url=item.manual_amazon_url,
-                )
+                result = ({"asin": item.asin, "status": "cached", "images": cached_urls, "product_facts": {}}
+                          if cached_urls else discovery.discover_for_vine_item(
+                              asin=item.asin,
+                              product_name=item.product_name,
+                              manual_url=item.manual_amazon_url,
+                          ))
             except Exception as exc:  # preserve the draft and continue this batch
                 # A source fetch is enrichment, not the transaction boundary for
                 # the parsed Vine row. Keep the exact failure class for bounded
@@ -991,7 +1000,11 @@ class VineImportService:
                 item.amazon_source_page_url = result.get("source_page_url") or item.amazon_source_page_url
             db.add(item)
 
-            cached_urls = self._lookup_cached_media_urls(db, item.asin)
+            cached_urls = cached_urls or self._lookup_cached_media_urls(
+                db, item.asin,
+                media_asset_ids=item.media_asset_ids_json if isinstance(item.media_asset_ids_json, list) else [],
+                user_id=item.user_id,
+            )
             discovered_urls = [str(url).strip() for url in (result.get("images") or []) if str(url).strip()]
             discovered_description = _sanitize_vine_text(result.get("description") or "")
             # A transient Amazon response must not erase durable evidence from
@@ -1179,20 +1192,21 @@ class VineImportService:
             listing.marketplace_data["draft_previews"] = build_marketplace_draft_previews(listing)
             listing.marketplace_data["destination_categories"] = destination_category_snapshot(listing)
 
-            if not (listing.image_urls or []):
-                image_urls_to_use = cached_urls or discovered_urls
-                if image_urls_to_use:
-                    listing.image_urls = image_urls_to_use
-                    listing.listing_images = self._build_trusted_amazon_listing_images(
-                        image_urls=image_urls_to_use,
-                        source_page_url=result.get("source_page_url") or item.amazon_source_page_url or item.item_url or item.manual_amazon_url,
-                        asin=item.asin,
-                        product_name=listing.title,
-                    )
-                    labels = [label for label in (listing.custom_labels or []) if label != "needs_photos"]
-                    listing.custom_labels = labels or None
-                else:
-                    listing.custom_labels = list(dict.fromkeys([*(listing.custom_labels or []), "needs_photos"]))
+            usable_existing_urls = self._filter_valid_gallery_urls([
+                str(value) for value in (listing.image_urls or []) if value
+            ])
+            if not usable_existing_urls and (cached_urls or discovered_urls):
+                self._merge_recovered_vine_images(
+                    listing,
+                    cached_urls or discovered_urls,
+                    source_page_url=result.get("source_page_url") or item.amazon_source_page_url or item.item_url or item.manual_amazon_url,
+                    asin=item.asin or resolved_asin or "LOCAL_MEDIA",
+                    product_name=listing.title,
+                )
+                labels = [label for label in (listing.custom_labels or []) if label != "needs_photos"]
+                listing.custom_labels = labels or None
+            elif not usable_existing_urls:
+                listing.custom_labels = list(dict.fromkeys([*(listing.custom_labels or []), "needs_photos"]))
             else:
                 listing.custom_labels = [label for label in (listing.custom_labels or []) if label != "needs_photos"] or None
 
@@ -2949,10 +2963,26 @@ class VineImportService:
             labels.append("needs_photos")
         return list(dict.fromkeys(labels))
 
-    def _lookup_cached_media_urls(self, db: Session, asin: str | None) -> list[str]:
+    def _lookup_cached_media_urls(
+        self, db: Session, asin: str | None, *, media_asset_ids: list[int] | None = None, user_id: int | None = None,
+    ) -> list[str]:
+        """Resolve durable local assets before consulting any external provider."""
+        local_urls: list[str] = []
+        asset_ids = list(dict.fromkeys(int(value) for value in (media_asset_ids or []) if str(value).isdigit()))
+        if asset_ids:
+            image_query = select(Image).where(Image.id.in_(asset_ids))
+            if user_id is not None:
+                image_query = image_query.where(Image.user_id == user_id)
+            for image in db.execute(image_query).scalars().all():
+                path = self._local_media_file_for_url(image.local_path)
+                if path is not None and path.is_file() and path.stat().st_size > 0:
+                    local_urls.append(self._to_public_media_path(str(path)))
+        if local_urls:
+            return list(dict.fromkeys(local_urls))
         if not asin:
             return []
-        cache = db.execute(select(ProductMediaCache).where(ProductMediaCache.asin == asin)).scalar_one_or_none()
+        cache_query = select(ProductMediaCache).where(ProductMediaCache.asin == asin)
+        cache = db.execute(cache_query.order_by(ProductMediaCache.fetched_at.desc().nullslast(), ProductMediaCache.id.desc())).scalars().first()
         if cache is None:
             return []
 
@@ -2961,11 +2991,58 @@ class VineImportService:
         gallery_urls = self._filter_valid_gallery_urls([str(url) for url in (filtered.get("gallery_image_urls") or []) if url])
         if gallery_urls:
             return gallery_urls
-
         if filtered.get("primary_image_url"):
             return self._filter_valid_gallery_urls([filtered["primary_image_url"]])
-
         return []
+
+    def _merge_recovered_vine_images(self, listing: Listing, image_urls: list[str], *, asin: str, product_name: str | None, source_page_url: str | None) -> int:
+        """Attach recovered product references idempotently without replacing operator media."""
+        recovered = self._build_trusted_amazon_listing_images(
+            image_urls=image_urls, source_page_url=source_page_url, asin=asin, product_name=product_name,
+        )
+        current = normalize_listing_images(
+            listing_images=listing.listing_images,
+            image_urls=listing.image_urls,
+            source_page_url=source_page_url,
+            source_platform="amazon_vine",
+            default_is_reference=True,
+            approved=False,
+        )
+        current = [
+            row for row in current
+            if row.get("operator_state") == "approved"
+            or row.get("operator_selected") is True
+            or self._filter_valid_gallery_urls([str(row.get("storage_path") or row.get("url") or "")])
+        ]
+        keys = {
+            str(row.get("storage_path") or row.get("url") or "").strip()
+            for row in current
+            if str(row.get("storage_path") or row.get("url") or "").strip()
+        }
+        added = 0
+        for row in recovered:
+            key = str(row.get("storage_path") or row.get("url") or "").strip()
+            if not key or key in keys:
+                continue
+            current.append(row)
+            keys.add(key)
+            added += 1
+
+        operator_primary = next((row for row in current if (row.get("role") == "primary" or row.get("is_primary") is True) and (row.get("operator_state") == "approved" or row.get("operator_selected") is True)), None)
+        primary = operator_primary or next((row for row in current if row.get("role") == "primary" or row.get("is_primary") is True), None)
+        if primary is None:
+            primary = next((row for row in current if row.get("operator_state") != "rejected"), None)
+        if primary is not None:
+            for row in current:
+                row["role"] = "primary" if row is primary else ("gallery" if row.get("role") == "primary" else row.get("role") or "gallery")
+                row["is_primary"] = row is primary
+        listing.listing_images = current
+        listing.image_urls = list(dict.fromkeys(
+            str(row.get("storage_path") or row.get("url") or "").strip()
+            for row in current
+            if row.get("operator_state") != "rejected" and str(row.get("storage_path") or row.get("url") or "").strip()
+        ))
+        return added
 
     def _build_trusted_amazon_listing_images(
         self,
@@ -3009,17 +3086,39 @@ class VineImportService:
         )
 
     def _to_public_media_path(self, path: str) -> str:
-        marker = "/storage/"
-        if marker in path:
-            return f"/media/{path.split(marker, 1)[1]}"
-        return path
+        local = self._local_media_file_for_url(path)
+        if local is None:
+            return path
+        configured_root = Path(settings.storage_root)
+        root = configured_root if configured_root.is_absolute() else (Path(__file__).resolve().parents[2] / configured_root)
+        try:
+            return f"/media/{local.relative_to(root.resolve()).as_posix()}"
+        except ValueError:
+            return path
 
     def _local_media_file_for_url(self, url: str | None) -> Path | None:
         raw = str(url or "").strip()
-        if not raw or not raw.startswith("/media/"):
+        if not raw:
             return None
-        relative = raw.removeprefix("/media/").lstrip("/")
-        return Path(settings.storage_root) / relative
+        if raw.lower().startswith(("http://", "https://")):
+            return None
+        configured_root = Path(settings.storage_root)
+        root = configured_root if configured_root.is_absolute() else (Path(__file__).resolve().parents[2] / configured_root)
+        root = root.resolve()
+        if raw.startswith("/media/"):
+            candidate = root / raw.removeprefix("/media/").lstrip("/")
+        elif raw.startswith("/storage/"):
+            candidate = root / raw.removeprefix("/storage/").lstrip("/")
+        else:
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = root / candidate
+        try:
+            resolved = candidate.resolve(strict=False)
+            resolved.relative_to(root)
+            return resolved
+        except (OSError, ValueError):
+            return None
 
     def _filter_valid_gallery_urls(self, image_urls: list[str] | None) -> list[str]:
         valid_urls: list[str] = []
@@ -3031,7 +3130,11 @@ class VineImportService:
             if is_known_prime_placeholder(cleaned):
                 continue
             local_file = self._local_media_file_for_url(cleaned)
-            if local_file is not None and (not local_file.exists() or local_file.stat().st_size <= 0):
+            if local_file is not None:
+                if not local_file.is_file() or local_file.stat().st_size <= 0:
+                    continue
+                cleaned = self._to_public_media_path(str(local_file))
+            elif not cleaned.startswith("https://"):
                 continue
             valid_urls.append(cleaned)
         return valid_urls
@@ -3135,9 +3238,12 @@ class VineImportService:
             if has_operator_approved_media:
                 already_present += 1
                 continue
-            if only_missing_images and normalized_images and not unsafe_images and has_approved_actual:
-                already_present += 1
-                continue
+            if only_missing_images and normalized_images and not unsafe_images:
+                current_urls = [str(image.get("storage_path") or image.get("url") or "") for image in normalized_images if image not in unsafe_images and image.get("operator_state") != "rejected"]
+                usable_current = self._filter_valid_gallery_urls(current_urls)
+                if has_approved_actual or any(self._local_media_file_for_url(url) is not None for url in usable_current):
+                    already_present += 1
+                    continue
             if not force_refresh and normalized_images and not unsafe_images:
                 already_present += 1
                 continue
@@ -3159,16 +3265,27 @@ class VineImportService:
                 str(source_metadata.get("manual_amazon_url") or source_metadata.get("item_url") or "").strip()
                 or (str(item.manual_amazon_url).strip() if item and item.manual_amazon_url else None)
             )
+            media_asset_ids = item.media_asset_ids_json if item and isinstance(item.media_asset_ids_json, list) else []
+            # Reuse exact-ASIN/import-linked local files first. A cache hit is
+            # durable evidence and avoids another Amazon/bridge request.
+            cached_local_urls = self._lookup_cached_media_urls(
+                db, asin or None, media_asset_ids=media_asset_ids, user_id=listing.user_id,
+            )
             result = {}
-            try:
-                result = discovery.discover_for_vine_item(
-                    asin=asin or None,
-                    product_name=product_name,
-                    manual_url=manual_url,
-                    force_media_refresh=force_media_retry,
-                ) if (asin or product_name or manual_url) else {}
-            except Exception:
-                result = {}
+            if not cached_local_urls:
+                try:
+                    result = discovery.discover_for_vine_item(
+                        asin=asin or None,
+                        product_name=product_name,
+                        manual_url=manual_url,
+                        force_media_refresh=force_media_retry,
+                    ) if (asin or product_name or manual_url) else {}
+                except Exception as exc:
+                    logger.warning(
+                        "Vine image discovery failed; preserving listing and retrying later",
+                        extra={"listing_id": listing.id, "failure_type": type(exc).__name__, "stage": "image_discovery"},
+                    )
+                    result = {}
             resolved_asin = str(result.get("asin") or asin or "").strip().upper()
             if resolved_asin and resolved_asin != asin:
                 asin = resolved_asin
@@ -3197,10 +3314,11 @@ class VineImportService:
                     ProductMediaCache.marketplace_region == settings.amazon_marketplace_region.upper(),
                 )
             ).scalar_one_or_none()
-            if cache is not None and cache.fetch_status == "fetched" and cache.source_provider not in {"manual"}:
+            gallery_urls = list(cached_local_urls)
+            if not gallery_urls and cache is not None and cache.fetch_status == "fetched" and cache.source_provider not in {"manual"}:
                 cache_result = provider._filter_cached_gallery(cache)
                 gallery_urls = self._filter_valid_gallery_urls(cache_result.get("gallery_image_urls") or [])
-            else:
+            if not gallery_urls:
                 gallery_urls = []
                 if result and result.get("image_status") in {"cached", "fetched"}:
                     gallery_urls = self._filter_valid_gallery_urls(
@@ -3227,38 +3345,27 @@ class VineImportService:
                 else:
                     bridge_failed += 1
 
-            trusted_catalog_images = self._build_trusted_amazon_listing_images(
-                image_urls=gallery_urls,
-                source_page_url=item.item_url if item else source_metadata.get("item_url"),
-                asin=asin,
-                product_name=product_name,
-            ) if gallery_urls else []
             refreshed_images = [image for image in normalized_images if not _is_unsafe_vine_image(image)]
+            listing.listing_images = refreshed_images
+            listing.image_urls = [
+                str(image.get("storage_path") or image.get("url") or "").strip()
+                for image in refreshed_images
+                if image.get("operator_state") != "rejected" and (image.get("storage_path") or image.get("url"))
+            ]
+            if gallery_urls:
+                self._merge_recovered_vine_images(
+                    listing,
+                    gallery_urls,
+                    source_page_url=item.item_url if item else source_metadata.get("item_url"),
+                    asin=asin,
+                    product_name=product_name,
+                )
+            else:
+                logger.warning("Vine image recovery found no usable gallery", extra={"listing_id": listing.id, "asin": asin, "result_image_status": (result or {}).get("image_status"), "discovery_image_count": len((result or {}).get("images") or []), "cached_asset_count": len(cached_local_urls), "cache_status": cache.fetch_status if cache else None})
             discovered_description = _sanitize_vine_text((result or {}).get("description") or (listing.description or ""))
             prior_facts = _clean_amazon_facts((listing.source_metadata or {}).get("amazon_product_facts"))
             fresh_facts = _clean_amazon_facts((result or {}).get("product_facts"))
             amazon_facts = fresh_facts if _facts_have_content(fresh_facts) else prior_facts
-            if has_approved_actual:
-                merged_images = refreshed_images
-                if trusted_catalog_images:
-                    existing_keys = {
-                        f"{str(img.get('storage_path') or '')}|{str(img.get('source_url') or '')}"
-                        for img in merged_images
-                    }
-                    for image in trusted_catalog_images:
-                        key = f"{str(image.get('storage_path') or '')}|{str(image.get('source_url') or '')}"
-                        if key not in existing_keys:
-                            merged_images.append(image)
-                            existing_keys.add(key)
-                listing.listing_images = normalize_listing_images(listing_images=merged_images)
-                listing.image_urls = [image["storage_path"] for image in (listing.listing_images or []) if image.get("operator_state") != "rejected"]
-            elif trusted_catalog_images:
-                listing.listing_images = normalize_listing_images(listing_images=trusted_catalog_images)
-                listing.image_urls = [image["storage_path"] for image in (listing.listing_images or []) if image.get("operator_state") != "rejected"]
-            else:
-                listing.listing_images = refreshed_images
-                listing.image_urls = [image["storage_path"] for image in (listing.listing_images or []) if image.get("operator_state") != "rejected"]
-
             if not is_human_owned_field(source_metadata, "description"):
                 hydrated_facts = self._hydrate_vine_facts(
                     {**(amazon_facts or {}), "product_description": discovered_description or (amazon_facts or {}).get("product_description")},
@@ -3485,6 +3592,7 @@ class VineImportService:
         db: Session,
         *,
         user_id: int,
+        listing_ids: list[int] | None = None,
         since_order_date: date | None = None,
         include_archived: bool = False,
         limit: int = 250,
@@ -3507,6 +3615,7 @@ class VineImportService:
                 Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
                 not_(func.coalesce(cast(Listing.custom_labels, String), "").ilike("%archived_vine%")),
                 not_(func.coalesce(cast(Listing.custom_labels, String), "").ilike("%archived_sold%")),
+                *([Listing.id.in_(list(dict.fromkeys(listing_ids)))] if listing_ids else []),
                 *(
                     [VineImportItem.order_date.is_not(None), VineImportItem.order_date >= since_order_date]
                     if since_order_date is not None else []
@@ -3522,7 +3631,7 @@ class VineImportService:
         from app.services.image_quality import PRIME_LOGO_SHA256, is_known_prime_placeholder, validate_image_file
         from app.services.vine_image_recovery import enqueue_recovery
 
-        result = {"eligible": 0, "created": 0, "already_queued": 0, "has_usable_media": 0,
+        result = {"eligible": 0, "created": 0, "already_queued": 0, "has_usable_media": 0, "recovered_from_cache": 0,
                   "missing_asin": 0, "title_only_jobs_created": 0, "archived": 0}
         for listing, item in latest.values():
             if not include_archived and self._is_archived_vine_listing(listing):
@@ -3565,6 +3674,29 @@ class VineImportService:
 
             source_metadata = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
             asin = str((item.asin if item else None) or source_metadata.get("asin") or source_metadata.get("amazon_asin") or "").strip().upper()
+            cached_urls = self._lookup_cached_media_urls(
+                db,
+                asin or None,
+                media_asset_ids=(item.media_asset_ids_json if item and isinstance(item.media_asset_ids_json, list) else []),
+                user_id=user_id,
+            )
+            if cached_urls:
+                added = self._merge_recovered_vine_images(
+                    listing,
+                    cached_urls,
+                    asin=asin or str(source_metadata.get("amazon_match_asin") or "LOCAL_MEDIA").strip().upper(),
+                    product_name=listing.title or (item.product_name if item else None),
+                    source_page_url=(item.amazon_source_page_url or item.item_url) if item else source_metadata.get("amazon_source_page_url"),
+                )
+                if added or any(str(value).strip() for value in (listing.image_urls or [])):
+                    result["recovered_from_cache"] += 1
+                    if item:
+                        item.media_status = "cached"
+                        item.image_import_status = "cached"
+                        item.image_import_error = None
+                        db.add(item)
+                    db.add(listing)
+                    continue
             if not re.fullmatch(r"[A-Z0-9]{10}", asin):
                 asin = None
             title_hint = str(listing.title or source_metadata.get("product_name") or (item.product_name if item else "") or "").strip()

@@ -1,0 +1,68 @@
+# P0 Vine and Revenue Recovery Ledger
+
+Updated: 2026-12-14 UTC
+
+## Scope and safety
+
+- Canonical branch: `main`; starting commit: `8de91ef64cad66dcada3cbd1331f8e134bb1e05a`.
+- Production is read-only during diagnosis; no production listing, price, image, marketplace, or schema data has been modified.
+- Production release activation is authorized by the operator, but no listing may be published without item-level or batch-level approval. Approval alone must never publish.
+- Staging is the existing `posterpro_staging` database and services on 8130/3131.
+
+## Confirmed Vine and approval findings
+
+- Production contains 1,442 Amazon Vine listing records. Of these, 1,422 have at least one valid local image association; 20 have no image association.
+- Of the 20, two have exact linked local media asset IDs and are recoverable without an external request. Eighteen have no local asset; their ASIN is present, but any new source retrieval remains subject to authorization and source availability.
+- Earlier audit code falsely counted 86 local images as broken because it did not recognize absolute storage paths. A corrected storage-root audit found 32,190 `/media/...` and 2,058 absolute local references and no missing local files among them.
+- Production Vine status distribution: draft 63, ready 62, posted 159, `PROCESSED` 1,096, archived 62. Processing state: blocked 13, complete 698, needs_attention 681, queued 4, retry 17, unpublishing 29.
+- `GET /listings?source_type=amazon_vine&queue=review` returned zero because lifecycle classification required current publication readiness. Human review and marketplace publishability were conflated. The API and actual Listings route use the same canonical classifier; the inactive legacy drawer was not the production route.
+- Pricing evidence remains a publication gate. Missing evidence does not create a price; such items can still be reviewable with a visible blocker.
+- Vine import currently creates recovery jobs only for a subset of unlinked imports. Production recovery jobs were all terminal review states (137 total), with zero pending; enqueue/backfill coverage did not include every image-less listing.
+- Production Vine import rows: 16,413; 8,914 linked import rows (1,439 distinct listing IDs), 7,499 without listing links; zero dangling linked listing IDs.
+
+## Fixes in progress
+
+- Separate Vine human-review classification from marketplace publication readiness.
+- Include image-, price-, category-, and specifics-blocked Vine products in the actionable review workflow without changing publication gates.
+- Enforce explicit publishing action after approval regardless of legacy auto-publish preference.
+- Reuse linked local media before source discovery; validate configured-storage references; deduplicate associations; restore a primary when absent while preserving operator-selected primary media.
+- Add bounded selected-item recovery controls (maximum 25) and surface local reuse/job counts.
+- Fix remote HTTPS image URLs being misclassified as relative local file paths.
+- Upgrade Next.js to maintained patched 15.5.29 and update the dependency tree; current `npm audit` reports zero vulnerabilities after compatible PostCSS and brace-expansion overrides and ESLint 9 upgrade.
+
+## Validation status
+
+- Targeted backend tests: 7 passed for image recovery, queue semantics, approval behavior, and canonical readiness.
+- Frontend Vitest: 21 files, 67 tests passed.
+- Browser-extension test command started; completion count not yet captured.
+- Full backend suite, bridge/browser suite, staging seeded UI acceptance, release build, hosted CI, deployment, and production verification remain outstanding.
+- No commit, push, release candidate, or activation has occurred.
+
+## Remaining release blockers
+
+- Complete automated test gates and staging UI/browser acceptance.
+- Verify retry endpoint coverage and durable image recovery semantics, including exact identity and storage rights.
+- Build and activate a versioned staging candidate using the existing release process; preserve shared media roots and active worker queues.
+- Verify GitHub Actions after pushing the canonical commit.
+- Production deployment can proceed only after compatible build, migration preflight, rollback verification, staging acceptance, and deployment lock/stale-release checks.
+- Live eBay, Google Photos, Facebook, and Mercari publication acceptance requires operator-authorized item(s) and real provider readback; no mock result counts as success.
+
+## Expanded recovery mandate and pause checkpoint — 2026-12-14
+
+- Operator expanded the scope from Vine recovery to end-to-end inventory-to-publication, prioritizing current Vine intake/approval, eBay, Google Photos Timeline, then Facebook Marketplace and Mercari. Facebook/Mercari full supported taxonomy selection and publishing-form integration are immediate deliverables. Publishing still requires explicit item/batch approval; paid AI, price changes, destructive migrations, and overwrite of operator-approved work remain prohibited absent approval.
+- Working tree is intentionally dirty and must be preserved. In addition to the files listed below, an untracked `data/` directory appeared and has not been inspected or modified. Do not clean/reset/stash or build from this tree before reviewing all unique changes and data ownership.
+- Latest validation: `backend/tests/test_canonical_readiness.py` 73 passed after queue-order fixes; previous full backend run was 1,196 passed, 3 skipped, 13 failed on an earlier in-progress revision, so the full suite must be rerun. Frontend Vitest: 21 files / 67 tests passed. Next 15.5.29 production build passed; `npm audit` reported 0 vulnerabilities after overrides. Browser bridge tests: 22 passed. Browser-extension test completion was not captured; process is no longer running.
+- Existing staging health previously returned 200 (`posterpro_staging`, backend 8130, frontend 3131). Current staging is still the old immutable release based on the starting commit; no new candidate was built or activated. No code has been committed, pushed, deployed, or migrated.
+- Source files modified: backend `routes.py`, `vine_imports.py`, `canonical_readiness.py`, `vine_image_recovery.py`, `vine_import_service.py`, `workers/tasks.py`; tests `test_canonical_readiness.py`, `test_marketplace_api.py`, `test_vine_import.py`; frontend `ListingsGridCard.js`, `lib/api.js`, `pages/listings.js`, `package.json`, `package-lock.json`. Ledger is new. Preserve and review untracked `data/` before proceeding.
+- Exact next sequence: inspect `git diff` and untracked `data/` without deletion; run focused Vine/import/image/approval tests and rerun full backend suite; run frontend tests/build, bridge and extension suites; inspect actual Facebook/Mercari adapter and taxonomy paths plus eBay blockers; finish staging synthetic browser acceptance; then commit coherent changes, push, verify hosted CI, build/activate a versioned staging release, and proceed to production only after migration/rollback/deployment gates. Never claim real marketplace publication without provider readback.
+- A concise recovery handoff is in `docs/P0_RESUME_CHECKPOINT_2026-12-14.md`.
+
+## Resume update — 2026-12-14
+
+**Validation completed:** full backend suite `1,211 passed, 3 skipped`; frontend Vitest `21 files / 67 tests passed`; Next.js 15.5.29 frontend build passed; `npm audit` 0 vulnerabilities; browser extension `214 passed`; browser bridge `22 passed`; focused Mercari tests `4 passed`; `git diff --check` and backend compileall passed.
+
+**Taxonomy integration state:** Mercari reference category path now reaches the manual listing preparation packet with its source/version namespace retained. It remains unverified against a current live Mercari form; no external category ID is treated as a native marketplace ID. Facebook seller-form taxonomy evidence remains partial (30 nodes, zero verified leaves) and the paired extension authorization is expired. Meta product catalog taxonomy is a distinct reference and cannot substitute for Marketplace seller-form categories. No crawler or unauthorized marketplace automation is used.
+
+**Release state:** branch `main`, HEAD still `8de91ef64cad66dcada3cbd1331f8e134bb1e05a`, dirty working tree preserved. No commit, push, release build, activation, migration, or deployment. Staging DB has only baseline plus five recorded migrations and lacks source taxonomy tables; migration review is required before staging acceptance. Production remained read-only; no marketplace listing was published.
+
+**Next:** review full diffs and preserve `data/`; resolve staging migration compatibility and implement supported hierarchical reference selection; stage a reviewed immutable candidate and perform UI/browser acceptance; commit/push and verify hosted CI; then evaluate production gates and live provider acceptance with explicit item approval.

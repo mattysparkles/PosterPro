@@ -57,6 +57,7 @@ import {
   backfillVineListingImages,
   repairAllVineListingImages,
   refreshVineListingMetadata,
+  enqueueVineImageRecovery,
   deleteListing as deleteListingApi,
   deleteListingsBulk as deleteListingsBulkApi,
   generateListing,
@@ -342,7 +343,8 @@ function getListingTitle(listing) {
 }
 
 function getListingPrice(listing) {
-  return Number(listing.suggested_price || listing.price || 0).toFixed(0);
+  const value = Number(listing.listing_price || listing.suggested_price || listing.price || 0);
+  return Number.isFinite(value) && value > 0 ? value.toFixed(0) : null;
 }
 
 function getListingImageCount(listing) {
@@ -654,6 +656,7 @@ export default function ListingsPage() {
   const [crosspostDestinations, setCrosspostDestinations] = useState([]);
   const [bulkCrosspostBusy, setBulkCrosspostBusy] = useState(false);
   const [bulkCategoryApplyBusy, setBulkCategoryApplyBusy] = useState(false);
+  const [vineImageRecoveryBusy, setVineImageRecoveryBusy] = useState(false);
   const [bulkCategorySourceByMarketplace, setBulkCategorySourceByMarketplace] = useState({});
   const [taxonomySuggestionJob, setTaxonomySuggestionJob] = useState(null);
   const [taxonomySuggestionBusy, setTaxonomySuggestionBusy] = useState(false);
@@ -1893,21 +1896,19 @@ export default function ListingsPage() {
   };
 
   const retrySelectedVineImages = async () => {
-    if (!selectedVineRows.length) {
-      toast.error('Select one or more Vine listings first.');
-      return;
+    if (!selectedVineRows.length || selectedVineRows.length > 25 || vineImageRecoveryBusy) return;
+    setVineImageRecoveryBusy(true);
+    try {
+      const result = await enqueueVineImageRecovery(selectedVineRows.map((listing) => listing.id));
+      await reload();
+      const reused = Number(result?.recovered_from_cache || 0);
+      const queued = Number(result?.created || 0);
+      toast.success(`${reused} item${reused === 1 ? '' : 's'} restored from local media; ${queued} recovery job${queued === 1 ? '' : 's'} queued.`);
+    } catch (error) {
+      toast.error(error?.message || 'Could not queue Vine image recovery.');
+    } finally {
+      setVineImageRecoveryBusy(false);
     }
-    const result = await backfillVineListingImages({
-      includeArchived: false,
-      forceRefresh: true,
-      strictMatch: true,
-      onlyMissingImages: false,
-      listingIds: selectedVineRows.map((listing) => listing.id),
-    });
-    await reload();
-    toast.success(
-      `Retried image fetch for ${Number(result?.updated || 0)} listing${Number(result?.updated || 0) === 1 ? '' : 's'} across ${selectedVineRows.length} selected Vine row${selectedVineRows.length === 1 ? '' : 's'}.`,
-    );
   };
 
   const deleteListing = async (listingId, { silent = false } = {}) => {
@@ -2511,6 +2512,7 @@ export default function ListingsPage() {
                   </div>
                 ))}
                 {workflowPreferences.bulk_approval_enabled && selectedReviewRows.length ? <Button variant="outline" size="sm" onClick={approveSelected}>Approve selected</Button> : null}
+                {selectedVineRows.length ? <Button variant="outline" size="sm" disabled={vineImageRecoveryBusy || selectedVineRows.length > 25} onClick={retrySelectedVineImages}>{vineImageRecoveryBusy ? 'Queueing image recovery…' : `Retry images for ${selectedVineRows.length} Vine item${selectedVineRows.length === 1 ? '' : 's'}`}</Button> : null}
                 <Button variant="outline" size="sm" onClick={approveAndPublishSelected}>{selectedReviewRows.length ? 'Approve & queue publish' : 'Queue selected for publishing'}</Button>
                 <Button variant="outline" size="sm" onClick={() => runBulkMarketplacePreflight(['ebay'])} disabled={bulkPreflightLoading}>Run eBay preflight</Button>
                 <div className="flex items-center gap-2 rounded-lg border border-[#d0d5dd] bg-white px-2 py-1">
@@ -2682,8 +2684,9 @@ export default function ListingsPage() {
                         </div>
                         <div className="min-w-0 flex-1">
                           <p className="line-clamp-2 text-sm font-semibold text-[#101828]">{getListingTitle(listing)}</p>
-                          <p className="mt-1 text-base font-bold text-[#101828]">${getListingPrice(listing)}</p>
+                          <p className="mt-1 text-base font-bold text-[#101828]">{getListingPrice(listing) === null ? 'Not priced' : `$${getListingPrice(listing)}`}</p>
                           <p className="mt-1 text-xs text-[#667085]">#{listing.id} · {formatListingBucket(getListingBucket(listing))}</p>
+                          {getListingBucket(listing) === 'review' && Array.isArray(listing.attention_reasons) && listing.attention_reasons.length ? <p className="mt-1 line-clamp-2 text-xs font-medium text-amber-800" title={listing.attention_reasons.join('; ')}>Review blockers: {listing.attention_reasons[0]}</p> : null}
                           <div className="mt-2 flex flex-wrap gap-1.5">
                             {(getListingMarketplaces(listing, enabledPlatforms, { allowFallback: false }).length ? getListingMarketplaces(listing, enabledPlatforms, { allowFallback: false }) : ['unassigned']).map((market) => <span key={market} className="rounded-full bg-[#f2f4f7] px-2 py-1 text-[11px] font-semibold text-[#475467]">{formatMarketplace(market)}</span>)}
                           </div>
@@ -3294,7 +3297,7 @@ export default function ListingsPage() {
             {
               key: 'price',
               label: 'Price',
-              render: (listing) => `$${getListingPrice(listing)}`,
+              render: (listing) => getListingPrice(listing) === null ? 'Not priced' : `$${getListingPrice(listing)}`,
             },
             {
               key: 'quantity',

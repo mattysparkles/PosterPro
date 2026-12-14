@@ -1510,6 +1510,23 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
         and not review_shipping_setup_required
         and not missing_valid_price
     ) and not attention and not canonical_blocking_reasons and not destination_remote_live
+    # Vine's human review queue is an inspection handoff, not a promise that
+    # any destination can publish the item.  Imports carry this durable marker
+    # when a draft is prepared.  Keep the item visible to the operator while
+    # image, price, category, specifics, or marketplace setup is unresolved;
+    # those conditions remain in blocking_reasons and publishable stays false.
+    # An existing operator approval and any live marketplace identity take
+    # precedence over this preparation marker.
+    vine_human_review_ready = bool(
+        is_amazon_vine
+        and not destination_remote_live
+        and not source_metadata.get("operator_approved_at")
+        and not (getattr(listing, "sold_at", None) or int(getattr(listing, "quantity", None) or 1) <= 0)
+        and listing_status not in {"archived", "rejected", "sold", "published", "posted"}
+        and (getattr(listing, "needs_review", False) or source_metadata.get("vine_ready_for_approval"))
+        and bool(str(getattr(listing, "title", None) or getattr(listing, "suggested_title", None) or "").strip())
+    )
+    human_review_ready = vine_human_review_ready or canonical_review_ready
     publication_price_missing = resolve_authoritative_listing_price(listing) is None
     canonical_publish_ready = canonical_review_ready and not review_shipping_setup_required and not publication_price_missing
     destination_rows = preflight_rows if isinstance(preflight_rows, dict) else {}
@@ -1572,17 +1589,18 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
     queue = (
         "PUBLISHED" if destination_remote_live
         else "DRAFTS" if listing_status not in {"ready", "processed", "posted", "published"} and processing_state == "queued" and not getattr(listing, "needs_review", False) and not getattr(listing, "processing_stage", None) and not getattr(listing, "processing_blocking_reason", None)
-        # Explicit preflight/processing blockers outrank the transient state.
-        # A queued review row with a destination blocker is actionable, not
-        # merely in flight; otherwise the UI and publisher disagree about it.
-        else "NEEDS_ATTENTION" if attention
+        # Active jobs and scheduled retries remain Processing. A lease-less
+        # or otherwise stalled job falls through to Needs Attention.
         else "PROCESSING" if (
-            transient_processing
+            transient_processing and not stalled and not attention
             or (machine_only_blockers and not attention)
             or (destination_preflight_pending and not attention)
-            or (not processing_complete and not attention and not blockers)
+            or (not processing_complete and not attention and not blockers and not stalled)
         )
+        # Concrete blockers remain actionable even when a review marker exists.
+        else "NEEDS_ATTENTION" if (attention or (is_amazon_vine and not configured_targets))
         else "READY" if (listing_status == "ready" and bool(source_metadata.get("operator_approved_at")) and canonical_publish_ready)
+        else "NEEDS_REVIEW" if (human_review_ready and not destination_remote_live)
         # A persisted needs_review bit is historical evidence only. It cannot
         # override current identity, machine, or destination blockers.
         else "NEEDS_REVIEW" if (canonical_review_ready and (getattr(listing, "needs_review", False) or canonical_product_complete) and not destination_remote_live)
@@ -1621,6 +1639,8 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
         "destination_preflight_pending": destination_preflight_pending,
         "shipping_setup_required": review_shipping_setup_required,
         "review_required": canonical_review_ready and not destination_remote_live,
+        "human_review_ready": human_review_ready and not destination_remote_live,
+        "publication_ready": canonical_publish_ready and not destination_remote_live,
         "reviewable_destinations": [target for target, is_ready in product_validated_destinations.items() if is_ready],
         "execution_refresh_required_destinations": [target for target, is_fresh in execution_fresh_destinations.items() if not is_fresh and product_validated_destinations.get(target)],
         "destination_readiness": {

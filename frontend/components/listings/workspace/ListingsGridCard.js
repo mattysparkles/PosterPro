@@ -100,7 +100,7 @@ export default function ListingsGridCard({
       <div className="mt-4 grid grid-cols-3 gap-3">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#667085]">Price</p>
-          <p className="mt-1 text-sm font-semibold text-[#101828]">${getListingPrice(listing)}</p>
+          <p className="mt-1 text-sm font-semibold text-[#101828]">{getListingPrice(listing) === null ? 'Not priced' : `$${getListingPrice(listing)}`}</p>
         </div>
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#667085]">Qty</p>

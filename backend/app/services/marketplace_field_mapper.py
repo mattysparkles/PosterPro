@@ -539,7 +539,14 @@ def build_marketplace_payload(listing: Listing, marketplace: str) -> dict[str, A
         destination_specifics = _marketplace_item_specifics(listing, market, shared["item_specifics"])
         destination_shipping = _destination_shipping(listing, market, shipping)
         category_mapping = _confirmed_category_mapping(listing, market)
-        category_hint = category_mapping.get("category_path") or _marketplace_override(listing, market, "category", shared["category"])
+        shipping_profile = listing.shipping_profile if isinstance(listing.shipping_profile, dict) else {}
+        mercari_preparation = shipping_profile.get("mercari") if isinstance(shipping_profile.get("mercari"), dict) else {}
+        prepared_category_path = str(mercari_preparation.get("category_path") or "").strip() or None
+        category_hint = (
+            category_mapping.get("category_path")
+            or prepared_category_path
+            or _marketplace_override(listing, market, "category", shared["category"])
+        )
         return {
             "marketplace": market,
             "title": _marketplace_override(listing, market, "title", shared["title"]),
@@ -547,6 +554,19 @@ def build_marketplace_payload(listing: Listing, marketplace: str) -> dict[str, A
             "price": _marketplace_override(listing, market, "price", shared["price"]),
             "condition": _marketplace_override(listing, market, "condition", shared["condition"]),
             "category_hint": category_hint,
+            # A manually selected reference from Mercari's spreadsheet taxonomy
+            # is useful to prepare the live form, but its ID namespace is not
+            # the browser form's ID namespace. Keep this evidence separate
+            # from a current, publishable category mapping.
+            "category_preparation": ({
+                "category_path": prepared_category_path,
+                "reference_category_id": mercari_preparation.get("category_id") or None,
+                "category_key": mercari_preparation.get("category_key") or None,
+                "source_namespace": mercari_preparation.get("category_source_namespace") or None,
+                "taxonomy_version_id": mercari_preparation.get("category_version_id") or None,
+                "reference_verification_status": mercari_preparation.get("category_status") or "unverified",
+                "live_form_confirmation_required": True,
+            } if prepared_category_path else None),
             **({
                 "category_id": category_mapping.get("category_id"),
                 "category_path": category_mapping.get("category_path"),

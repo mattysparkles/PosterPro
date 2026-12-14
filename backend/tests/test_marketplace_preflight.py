@@ -75,6 +75,42 @@ def test_mercari_payload_uses_only_current_operator_confirmed_category_mapping()
     assert "category_path" not in stale_payload
 
 
+def test_mercari_saved_spreadsheet_reference_prepares_form_without_claiming_live_mapping():
+    listing = Listing(
+        user_id=2,
+        status=ListingStatus.draft,
+        title="Stainless steel kettle",
+        description="A stainless steel kettle.",
+        listing_price=24,
+        quantity=1,
+        condition="New",
+        category_suggestion="Home > Kitchen",
+        shipping_profile={"mercari": {
+            "category_path": "Home & Garden > Kitchen & Dining > Kettles",
+            "category_id": "sheet-402",
+            "category_key": "mercari-ref-kettle",
+            "category_source_namespace": "mercari_spreadsheet_import",
+            "category_version_id": "mercari-sheet-v1",
+            "category_status": "authoritatively_verified",
+        }},
+    )
+    payload = build_marketplace_payload(listing, "mercari")
+    assert payload["category_hint"] == "Home & Garden > Kitchen & Dining > Kettles"
+    assert payload["category_preparation"] == {
+        "category_path": "Home & Garden > Kitchen & Dining > Kettles",
+        "reference_category_id": "sheet-402",
+        "category_key": "mercari-ref-kettle",
+        "source_namespace": "mercari_spreadsheet_import",
+        "taxonomy_version_id": "mercari-sheet-v1",
+        "reference_verification_status": "authoritatively_verified",
+        "live_form_confirmation_required": True,
+    }
+    assert "category_id" not in payload
+    assert payload["marketplace_category_mapping"] is None
+    result = MarketplacePreflightService()._build_mercari_preflight(listing, {"actual_image_count": 0})
+    assert "MERCARI_CATEGORY_MISSING" in {blocker["code"] for blocker in result["blockers"]}
+
+
 def test_mercari_preflight_blocks_missing_seller_photo_and_unverified_category_schema():
     listing = Listing(
         user_id=2,

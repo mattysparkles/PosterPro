@@ -600,6 +600,9 @@ def test_vine_missing_price_is_attention_with_simple_set_price_action(db_session
     )
     result = canonical_listing_readiness(listing)
     assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["human_review_ready"] is True
+    assert result["publication_ready"] is False
+    assert result["publishable"] is False
     assert "Set a selling price" in result["blocking_reasons"]
     assert not any("unsupported estimate" in str(reason).lower() or "pricing research" in str(reason).lower() for reason in result["blocking_reasons"])
 
@@ -627,7 +630,7 @@ def test_failed_ebay_does_not_hide_other_preflight_passed_destination(db_session
     assert result["destination_readiness"]["facebook"]["reviewable"] is True
 
 
-def test_vine_without_selected_destination_is_not_needs_review(db_session):
+def test_vine_without_selected_destination_remains_human_reviewable(db_session):
     user = User(email="readiness-vine-no-destination@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="amazon_vine", processing_state="complete", needs_review=True,
@@ -660,7 +663,9 @@ def test_under_25_cached_ebay_seller_paid_shipping_is_not_reviewable(db_session)
         }})}}},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] != "NEEDS_REVIEW"
+    assert result["queue"] == "PROCESSING"
+    assert result["human_review_ready"] is False
+    assert result["publishable"] is False
     assert result["reviewable_destinations"] == []
 
 

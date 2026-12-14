@@ -1791,6 +1791,14 @@ export async function repairVineImages(batchId, itemIds) {
   });
 }
 
+export async function enqueueVineImageRecovery(listingIds) {
+  return jsonFetch(`${API_BASE}/listings/vine/image-recovery/enqueue`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ listing_ids: listingIds }),
+  });
+}
+
 export async function fetchVineImageRecoveryJobs() {
   return jsonFetch(`${API_BASE}/imports/vine/image-recovery-jobs`);
 }

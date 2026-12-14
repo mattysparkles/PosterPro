@@ -325,6 +325,7 @@ def test_vine_recovery_staging_batch_enqueues_twenty_prime_placeholders_without_
     )
 
     assert result == {"eligible": 20, "created": 20, "already_queued": 0,
+                      "recovered_from_cache": 0,
                       "has_usable_media": 0, "missing_asin": 0,
                       "title_only_jobs_created": 0, "archived": 0}
     jobs = db_session.query(VineImageRecoveryJob).filter_by(user_id=user.id).all()
@@ -373,7 +374,7 @@ def test_image_recovery_candidate_requires_operator_attach_and_remains_pending_r
     assert candidate["metadata"]["identity_state"] == "asin_verified_variant_unverified"
     assert listing.image_urls == ["/media/candidate.jpg"]
     assert candidate["metadata"]["candidate_sha256"] == digest
-    assert candidate["is_primary"] is False
+    assert candidate["is_primary"] is True
     assert result["preflight_jobs"]["ebay"]["queued"] is True
     assert queued == [(listing.id, "ebay"), (listing.id, "facebook")]
 

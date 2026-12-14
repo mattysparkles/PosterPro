@@ -36,6 +36,37 @@ def test_mercari_connector_is_manual_only():
     }
 
 
+def test_mercari_assisted_payload_keeps_saved_category_path_separate_from_reference_id(db_session):
+    owner = User(email=f"mercari-category-packet-{uuid4()}@example.com", password_hash="x")
+    db_session.add(owner)
+    db_session.flush()
+    listing = Listing(
+        user_id=owner.id,
+        title="Stainless steel kettle",
+        description="A stainless steel kettle.",
+        listing_price=24,
+        condition="New",
+        category_suggestion="Home > Kitchen",
+        shipping_profile={"mercari": {
+            "category_path": "Home & Garden > Kitchen & Dining > Kettles",
+            "category_id": "sheet-402",
+            "category_source_namespace": "mercari_spreadsheet_import",
+            "category_version_id": "mercari-sheet-v1",
+            "category_status": "authoritatively_verified",
+        }},
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    payload = build_extension_marketplace_payload(
+        db_session, user=owner, listing=listing, marketplace="mercari", action="CREATE",
+    )
+    assert payload["category_hint"] == "Home & Garden > Kitchen & Dining > Kettles"
+    assert payload["category_preparation"]["reference_category_id"] == "sheet-402"
+    assert payload["category_preparation"]["live_form_confirmation_required"] is True
+    assert payload.get("category_id") is None
+
+
 def test_legacy_facebook_association_url_yields_remote_id_and_reusable_url():
     assert normalize_facebook_remote_identity("https://www.facebook.com/marketplace/item/2538147423350155") == (
         "2538147423350155", "https://www.facebook.com/marketplace/item/2538147423350155",

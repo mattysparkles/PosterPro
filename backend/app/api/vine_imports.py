@@ -229,13 +229,29 @@ def attach_vine_image_recovery_candidate(
                 "operator_review_required": True,
             },
         })
-        listing.listing_images = images
         urls = list(listing.image_urls or [])
         if public_path not in urls:
             urls.append(public_path)
         listing.image_urls = urls
         for marketplace in ("ebay", "facebook"):
             invalidate_marketplace_preflight(listing, marketplace)
+    primary = next((row for row in images if row.get("role") == "primary" or row.get("is_primary") is True), None)
+    if primary is None:
+        primary = next((row for row in images if row.get("operator_state") == "approved" or row.get("operator_selected") is True), None)
+    if primary is None:
+        primary = next((row for row in images if row.get("operator_state") != "rejected"), None)
+    if primary is not None:
+        for row in images:
+            row["is_primary"] = row is primary
+            if row is primary:
+                row["role"] = "primary"
+            elif row.get("role") == "primary":
+                row["role"] = "gallery"
+    listing.listing_images = images
+    listing.image_urls = list(dict.fromkeys(
+        [str(row.get("storage_path") or row.get("url") or "").strip() for row in images
+         if row.get("operator_state") != "rejected" and (row.get("storage_path") or row.get("url"))]
+    ))
     candidate["attached_to_listing"] = True
     candidate["attached_at"] = datetime.utcnow().isoformat()
     candidates = list(job.candidates_json or [])
