@@ -73,18 +73,21 @@ def test_zero_recorded_shipping_cost_uses_selected_carrier_estimate(db_session):
 def test_high_confidence_sold_evidence_flags_severe_underpricing_but_weak_evidence_does_not(db_session):
     _, listing = _seed_listing(db_session, title="Pokemon Base Set Ninetales Holo Card 1999", category="Trading Cards", listing_price=20)
     listing.item_specifics = {"Brand": "Pokemon", "Model": "Ninetales", "UPC": "012345678901"}
+    for amount in (98, 100, 110):
+        db_session.add(Listing(
+            user_id=listing.user_id, status=ListingStatus.ready,
+            title="Pokemon Base Set Ninetales Holo Card 1999", category_suggestion="Trading Cards",
+            condition="Used", sale_price=amount, item_specifics={"Brand": "Pokemon", "Model": "Ninetales", "UPC": "012345678901"},
+        ))
     db_session.add(listing)
     db_session.commit()
-    comps = [
-        {"title": "Pokemon Base Set Ninetales Holo Card 1999", "price": amount, "comp_type": "sold", "sold_evidence_verified": True, "sold_status": "completed_sold", "condition": "Used", "source_marketplace": "ebay", "matched_identifiers": {"upc": "012345678901"}}
-        for amount in (98, 100, 110)
-    ]
-    result = PricingResearchService().build_research(db_session, listing, external_comparables=comps)
+    result = PricingResearchService().build_research(db_session, listing)
     assert result["underpricing_risk"]["level"] == "SEVERE", (result["underpricing_risk"], [(row["relevance_score"], row["include"], row["mismatch_flags"]) for row in result["included_comps"] + result["excluded_comps"]])
     assert result["underpricing_risk"]["sold_comparable_count"] == 3
     assert result["underpricing_risk"]["sold_median"] == 100
 
-    weak = PricingResearchService().build_research(db_session, listing, external_comparables=[
+    _, weak_listing = _seed_listing(db_session, title="Possibly related card", category="Trading Cards", listing_price=20)
+    weak = PricingResearchService().build_research(db_session, weak_listing, external_comparables=[
         {"title": "Possibly related card", "price": 100, "comp_type": "sold", "condition": "Used", "source_marketplace": "ebay"},
     ])
     assert weak["underpricing_risk"]["level"] == "NONE"
@@ -121,6 +124,30 @@ def test_operator_attested_clipboard_sold_is_distinct_from_verified_market_evide
     assert result["provenance"] == "operator_attested_sold_comps"
     rejected = next(row for row in result["excluded_comps"] if row.get("source_record_id") == "123456789013")
     assert "model" in rejected["reason_excluded"]
+
+
+def test_unknown_shipping_does_not_become_zero_shipping_in_recommendation(db_session):
+    user, listing = _seed_listing(db_session, title="Keurig K-Classic Coffee Maker", category="Coffee Makers")
+    listing.item_specifics = {"Brand": "Keurig", "Model": "K-Classic"}
+    db_session.flush()
+    session = PricingResearchSession(user_id=user.id, listing_id=listing.id, status="CAPTURED",
+        search_query="Keurig K-Classic", search_url="https://www.ebay.com/sch/i.html?_nkw=Keurig+K-Classic&LH_Sold=1&LH_Complete=1")
+    db_session.add(session)
+    db_session.flush()
+    db_session.add(PricingResearchComparable(
+        session_id=session.id, listing_id=listing.id, source_record_id="123456789021",
+        title="Keurig K-Classic Coffee Maker Used", price=42, shipping_price=None, currency="USD",
+        condition="Used", source_url="https://www.ebay.com/itm/123456789021",
+        evidence_type="OPERATOR_CLIPBOARD_CAPTURE", verification_status="OPERATOR_ATTESTED_SOLD",
+        match_confidence=0, match_reason="Awaiting service scoring", product_identifiers={},
+        evidence_provenance={"capture_method": "operator_clipboard_selection", "operator_attested_sold": True}))
+    db_session.commit()
+    result = PricingResearchService().build_research(db_session, listing)
+    comp = next(row for row in result["included_comps"] if row.get("source_record_id") == "123456789021")
+    assert comp["shipping_price"] is None
+    assert comp["shipping_inclusive"] is False
+    assert comp["total_price"] is None
+    assert result["recommended_price"] is None
 
 
 def test_underpricing_leave_acknowledges_current_evidence_without_price_change(db_session, monkeypatch):
@@ -271,6 +298,20 @@ def test_external_sold_label_without_verified_transaction_is_not_a_sold_comp(db_
     ])
     assert result["sold_comp_count_used"] == 0
     assert result["recommended_price"] is None
+    assert result["excluded_comps"][0]["comp_type"] == "unverified_sold_claim"
+
+
+def test_external_verified_boolean_and_source_claim_cannot_bypass_trusted_evidence_validation(db_session):
+    _, listing = _seed_listing(db_session, title="Keurig K-Classic Coffee Maker", listing_price=20)
+    result = PricingResearchService().build_research(db_session, listing, external_comparables=[
+        {"title": "Keurig K-Classic Coffee Maker", "price": 120, "comp_type": "sold",
+         "sold_evidence_verified": True, "verification_status": "VERIFIED_SOLD",
+         "source_marketplace": "posterpro", "condition": "Used",
+         "evidence_provenance": {"capture_method": "caller_claim"}},
+    ])
+    assert result["verified_sold_comp_count"] == 0
+    assert result["sold_comp_count_used"] == 0
+    assert result["recommendation_eligible"] is False
     assert result["excluded_comps"][0]["comp_type"] == "unverified_sold_claim"
 
 

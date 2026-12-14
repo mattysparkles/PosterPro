@@ -188,6 +188,10 @@ def _local_historical_comps(db: Session, listing: Listing) -> list[dict]:
                 "normalized_title_tokens": sorted(_tokens(row.title)),
                 "manual": False,
                 "source_label": "PosterPro sold history",
+                # This marker is added only while reading PosterPro's own
+                # persisted sale record. External comparable payloads cannot
+                # assert it because _external_comps drops caller fields.
+                "_trusted_verified_sold": True,
             }
         )
     return out
@@ -253,10 +257,15 @@ def _captured_research_comps(db: Session, listing: Listing) -> list[dict]:
             "COMPLETED_UNSOLD": "completed_unsold",
             "UNVERIFIED": "unverified",
         }[status]
+        shipping = _safe_float(row.shipping_price)
         comps.append({
             "source_marketplace": "ebay", "comp_type": comp_type, "title": row.title,
             "price": row.price, "shipping_price": row.shipping_price, "currency": row.currency,
-            "total_price": round(float(row.price) + float(row.shipping_price or 0), 2),
+            # Unknown shipping is not the same as free shipping. Preserve the
+            # observed item price for review, but do not use it as a delivered
+            # transaction total in recommendations.
+            "total_price": round(float(row.price) + shipping, 2) if shipping is not None else None,
+            "shipping_inclusive": shipping is not None,
             "condition": row.condition, "sold_date": row.sold_date.isoformat() if row.sold_date else None,
             "source_url": row.source_url, "matched_identifiers": row.product_identifiers or {},
             "normalized_title_tokens": sorted(_tokens(row.title)), "manual": status == "OPERATOR_ATTESTED_SOLD",
@@ -265,6 +274,7 @@ def _captured_research_comps(db: Session, listing: Listing) -> list[dict]:
             "verification_status": status, "evidence_provenance": row.evidence_provenance or {},
             "operator_capture": row.evidence_type == "OPERATOR_CLIPBOARD_CAPTURE",
             "sold_evidence_verified": status == "VERIFIED_SOLD",
+            "_trusted_verified_sold": status == "VERIFIED_SOLD",
         })
     return comps
 
@@ -279,9 +289,11 @@ def _external_comps(external: list[dict] | None) -> list[dict]:
             continue
         shipping = _safe_float(row.get("shipping_price"))
         comp_type = str(row.get("comp_type") or row.get("state") or "active").strip().lower()
-        sold_evidence_verified = bool(row.get("sold_evidence_verified"))
-        if comp_type in {"sold", "completed"} and not sold_evidence_verified:
-            # A caller's label alone is not proof of a completed transaction.
+        # External comparable dictionaries are caller supplied. Neither a
+        # "sold" label, a verified boolean, nor a claimed PosterPro source is
+        # trustworthy transaction evidence at this boundary.
+        sold_evidence_verified = False
+        if comp_type in {"sold", "completed"}:
             comp_type = "unverified_sold_claim"
         rows.append(
             {
@@ -308,6 +320,7 @@ def _external_comps(external: list[dict] | None) -> list[dict]:
                 "match_rationale": str(row.get("match_rationale") or "").strip() or None,
                 "sold_status": str(row.get("sold_status") or comp_type).strip() or comp_type,
                 "sold_evidence_verified": sold_evidence_verified,
+                "_trusted_verified_sold": False,
             }
         )
     return rows
@@ -345,7 +358,7 @@ class PricingResearchService:
             else:
                 excluded.append(scored)
 
-        verified_sold = [comp for comp in included if comp["comp_type"] in {"sold", "completed"} and (comp.get("verification_status") == "VERIFIED_SOLD" or comp.get("source_marketplace") == "posterpro" or comp.get("sold_evidence_verified") is True)]
+        verified_sold = [comp for comp in included if comp.get("_trusted_verified_sold") is True]
         operator_attested_sold = [comp for comp in included if comp["comp_type"] == "operator_attested_sold"]
         sold = [comp for comp in included if comp["comp_type"] in {"sold", "completed", "operator_attested_sold"}]
         active = [comp for comp in included if comp["comp_type"] == "active"]
@@ -548,13 +561,6 @@ class PricingResearchService:
         score = 0.18
         reasons: list[str] = []
         mismatch_flags: list[str] = []
-        if comp.get("comp_type") in {"unverified_sold_claim", "completed_unsold", "unverified"}:
-            return {
-                **comp, "relevance_score": 0.0, "confidence": 0.0,
-                "include": False, "included": False, "excluded": True,
-                "reason_included": None, "reason_excluded": "completed-unsold or unverified evidence is not eligible for a price recommendation",
-                "mismatch_flags": [str(comp.get("comp_type") or "unverified")],
-            }
         # Known conflicting product identifiers are decisive. Keyword overlap
         # must never rescue a different UPC/ASIN/model/MPN.
         for key in ("upc", "gtin", "ean", "asin", "model", "mpn", "capacity", "size", "variant", "generation", "pack count"):
@@ -570,6 +576,13 @@ class PricingResearchService:
                 "include": include, "included": include, "excluded": True,
                 "reason_included": None, "reason_excluded": ", ".join(mismatch_flags),
                 "mismatch_flags": mismatch_flags,
+            }
+        if comp.get("comp_type") in {"unverified_sold_claim", "completed_unsold", "unverified"}:
+            return {
+                **comp, "relevance_score": 0.0, "confidence": 0.0,
+                "include": False, "included": False, "excluded": True,
+                "reason_included": None, "reason_excluded": "completed-unsold or unverified evidence is not eligible for a price recommendation",
+                "mismatch_flags": [str(comp.get("comp_type") or "unverified")],
             }
         if comp.get("manual"):
             score += 0.28
