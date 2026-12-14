@@ -81,6 +81,7 @@ PY
 (
   cd "$source_root/frontend"
   npm ci --no-audit --no-fund
+  POSTERPRO_INTERNAL_API_BASE="${POSTERPRO_INTERNAL_API_BASE:-http://127.0.0.1:8030}" \
   NEXT_PUBLIC_FRONTEND_GIT_SHA="$commit" \
   NEXT_PUBLIC_FRONTEND_BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   NODE_OPTIONS="--max-old-space-size=$node_heap" npm run build
