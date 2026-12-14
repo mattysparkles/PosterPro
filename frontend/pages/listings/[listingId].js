@@ -12,6 +12,7 @@ import Checkbox from "../../components/ui/checkbox";
 import PageHeader from "../../components/ui/page-header";
 import SectionPanel from "../../components/ui/section-panel";
 import StatusPill from "../../components/ui/status-pill";
+import EbaySoldResearchPanel from "../../components/EbaySoldResearchPanel";
 import { useAuth } from "../../contexts/AuthContext";
 import useDashboardData from "../../hooks/useDashboardData";
 import {
@@ -1582,6 +1583,16 @@ export default function ListingWorkspacePage() {
               ))}
             </div>
           </SectionPanel>
+
+          {!isNew && listing?.id ? <EbaySoldResearchPanel
+            listing={listing}
+            onListingUpdated={async () => {
+              const updated = await fetchListing(listing.id);
+              setListing(updated);
+              setForm(normalizeListingForm(updated));
+              return updated;
+            }}
+          /> : null}
 
           {!isNew && !listing?.sold_at ? <SectionPanel title="Record a sale" description="Sold this item in person or through another channel? Record it once and PosterPro will update inventory and reconcile active destinations.">
             <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_140px_auto] sm:items-end">
