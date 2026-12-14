@@ -16,7 +16,8 @@ from urllib.parse import urljoin, urlsplit
 
 MAX_CAPTURE_CHARS = 250_000
 MAX_CAPTURE_RESULTS = 100
-PRICE_RE = re.compile(r"(?:US\s*)?\$\s*([\d,]+(?:\.\d{1,2})?)", re.I)
+PRICE_RE = re.compile(r"(?:US\s*)?\$\s*([\d,]+(?:\.\d{1,2})?)(?![\d.,])", re.I)
+USD_AMOUNT_RE = re.compile(r"^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$")
 SOLD_DATE_RE = re.compile(r"\bSold\s+((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", re.I)
 ITEM_ID_RE = re.compile(r"/itm/(?:[^/?#]+/)?(\d{9,15})(?:[/?#]|$)", re.I)
 BEST_OFFER_RE = re.compile(r"best\s+offer\s+accepted", re.I)
@@ -83,6 +84,16 @@ def _date_text(value: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
+def _usd_amount(raw: str) -> float | None:
+    if not USD_AMOUNT_RE.fullmatch(raw):
+        return None
+    try:
+        value = round(float(raw.replace(",", "")), 2)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
 def parse_operator_clipboard(html_fragment: str, plain_text: str, capture_page_url: str) -> dict:
     html_fragment = str(html_fragment or "")[:MAX_CAPTURE_CHARS]
     plain_text = str(plain_text or "")[:MAX_CAPTURE_CHARS]
@@ -126,14 +137,13 @@ def parse_operator_clipboard(html_fragment: str, plain_text: str, capture_page_u
         price_match = PRICE_RE.search(candidate_text)
         if not price_match:
             continue
-        try:
-            price = round(float(price_match.group(1).replace(",", "")), 2)
-        except ValueError:
+        price = _usd_amount(price_match.group(1))
+        if price is None:
             continue
         # Best Offer display prices may be asking prices, not accepted amounts.
         status = "COMPLETED_UNSOLD" if UNSOLD_RE.search(candidate_text) else "UNVERIFIED"
-        ship_match = re.search(r"(?:\+\s*)?\$\s*([\d,]+(?:\.\d{1,2})?)\s+shipping", candidate_text, re.I)
-        shipping = round(float(ship_match.group(1).replace(",", "")), 2) if ship_match else (0.0 if re.search(r"free\s+shipping", candidate_text, re.I) else None)
+        ship_match = re.search(r"(?:\+\s*)?\$\s*([\d,]+(?:\.\d{1,2})?)(?![\d.,])\s+shipping", candidate_text, re.I)
+        shipping = _usd_amount(ship_match.group(1)) if ship_match else (0.0 if re.search(r"free\s+shipping", candidate_text, re.I) else None)
         sold_match = SOLD_DATE_RE.search(candidate_text)
         condition_text = candidate_text[sold_match.end():] if sold_match else candidate_text[len(title):]
         condition_match = re.search(r"\b(For parts or not working|For parts|Open box|Pre[- ]Owned|New|Used)\b", condition_text, re.I)

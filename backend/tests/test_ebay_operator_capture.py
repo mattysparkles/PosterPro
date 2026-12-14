@@ -35,6 +35,26 @@ def test_best_offer_display_price_cannot_be_operator_attested():
     assert row["attestation_block_reason"]
 
 
+@pytest.mark.parametrize("displayed_price", ["$0.00", "$1,23", "$1.234,56", "€32,00", "£32.00"])
+def test_invalid_or_unrecognized_currency_amounts_are_not_parsed_as_usd(displayed_price):
+    html = f'''<li class="s-item"><a href="/itm/123456789014">
+      <span class="s-item__title">Keurig K-Classic K50 Used</span>
+      <span>{displayed_price}</span><span>Sold Apr 12, 2026</span></a></li>'''
+    result = parse_operator_clipboard(html, "", SEARCH)
+    assert result["parsed_count"] == 0
+    assert result["comparables"] == []
+
+
+def test_missing_shipping_remains_unknown_and_missing_sold_date_is_not_attestable():
+    html = '''<li class="s-item"><a href="/itm/123456789015">
+      <span class="s-item__title">Keurig K-Classic K50 Used</span>
+      <span>$32.00</span><span>Pre-Owned</span></a></li>'''
+    row = parse_operator_clipboard(html, "", SEARCH)["comparables"][0]
+    assert row["shipping_price"] is None
+    assert row["sold_date_text"] is None
+    assert row["page_status_evidence"] == "UNVERIFIED"
+
+
 @pytest.mark.parametrize("url", [
     "https://www.ebay.com/sch/i.html?_nkw=x&LH_Sold=1",
     "https://www.ebay.com/sch/i.html?_nkw=x&LH_Complete=1",
