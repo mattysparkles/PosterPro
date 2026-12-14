@@ -105,10 +105,11 @@ if [[ "$python_version" != "$expected_python" || "$node_major" != "$expected_nod
 fi
 
 schema_version="${POSTERPRO_DATABASE_SCHEMA_VERSION:-baseline-existing-schema}"
+environment_file_reference="${POSTERPRO_ENVIRONMENT_FILE_REFERENCE:-/opt/apps/posterpro/repo/backend/.env}"
 feature_manifest_sha="$(sha256sum "$source_root/ops/FEATURE_MANIFEST.csv" | awk '{print $1}')"
 python_lock_sha="$(sha256sum "$source_root/backend/runtime-requirements.lock" | awk '{print $1}')"
 node_lock_sha="$(sha256sum "$source_root/frontend/package-lock.json" | awk '{print $1}')"
-migration_plan="20261109_shelf_census.sql,20261110_amazon_media_retry_state.sql,20261123_vine_image_recovery_jobs.sql,20261207_vine_title_only_recovery.sql"
+migration_plan="20261109_shelf_census.sql,20261110_amazon_media_retry_state.sql,20261123_vine_image_recovery_jobs.sql,20261207_vine_title_only_recovery.sql,20261213_pricing_research_sessions.sql"
 cat > "$release_dir/release.json" <<EOF
 {
   "release_id": "$release_id",
@@ -129,7 +130,7 @@ cat > "$release_dir/release.json" <<EOF
   "built_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "requires_operator_approval": true,
   "persistent_storage_root": "/mnt/posterprodata/app",
-  "environment_file_reference": "/opt/apps/posterpro/repo/backend/.env",
+  "environment_file_reference": "$environment_file_reference",
   "physical_printing_enabled": false,
   "candidate_only_reason": "Runtime built and checked; live migration preflight and coordinated versioned service transition rehearsal remain required before production eligibility."
 }
