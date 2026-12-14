@@ -34,9 +34,18 @@ CREATE INDEX IF NOT EXISTS ix_pricing_research_jobs_listing_id ON pricing_resear
 CREATE INDEX IF NOT EXISTS ix_pricing_research_jobs_session_id ON pricing_research_jobs(session_id);
 CREATE INDEX IF NOT EXISTS ix_pricing_research_jobs_status ON pricing_research_jobs(status);
 
-ALTER TABLE pricing_research_sessions
-    ADD CONSTRAINT fk_pricing_research_sessions_job_id
-    FOREIGN KEY (job_id) REFERENCES pricing_research_jobs(id);
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'fk_pricing_research_sessions_job_id'
+          AND conrelid = 'pricing_research_sessions'::regclass
+    ) THEN
+        ALTER TABLE pricing_research_sessions
+            ADD CONSTRAINT fk_pricing_research_sessions_job_id
+            FOREIGN KEY (job_id) REFERENCES pricing_research_jobs(id);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS pricing_research_comparables (
     id SERIAL PRIMARY KEY,

@@ -852,11 +852,12 @@ def test_recovery_image_identity_can_resolve_generic_photographed_item(db_sessio
 
     assert result["processed"] >= 1
     # Identification is persisted, but an image-derived estimate is not an
-    # authorized asking price. The draft stays blocked from review until a
-    # valid seller price is supplied.
+    # authorized asking price. The draft stays blocked until evidence-backed
+    # pricing research and a fresh marketplace preflight are complete.
     assert listing.needs_review is False
     assert listing.processing_state == "blocked"
-    assert "valid positive listing price" in (listing.processing_blocking_reason or "").lower()
+    assert "evidence-backed pricing research is required" in (listing.processing_blocking_reason or "").lower()
+    assert "fresh preflight" in (listing.processing_blocking_reason or "").lower()
     assert "RYOBI" in (listing.title or "")
     assert "LINK" in (listing.title or "")
     assert "image_identity_v1" in (listing.source_metadata or {}).get("recovery", {})
@@ -1685,7 +1686,8 @@ def test_image_identification_backlog_promotes_identified_recovery_listing(db_se
     assert listing.needs_review is False
     assert listing.processing_state == "blocked"
     assert listing.processing_stage == "quality_gate"
-    assert "valid positive listing price" in (listing.processing_blocking_reason or "").lower()
+    assert "evidence-backed pricing research is required" in (listing.processing_blocking_reason or "").lower()
+    assert "fresh preflight" in (listing.processing_blocking_reason or "").lower()
     assert "RYOBI" in (listing.title or "")
     assert "Impact Driver" in (listing.title or "")
 
@@ -1815,7 +1817,8 @@ def test_recovery_backfill_refreshes_empty_cached_image_identity(db_session, mon
     assert result["processed"] >= 1
     assert listing.needs_review is False
     assert listing.processing_state == "blocked"
-    assert "valid positive listing price" in (listing.processing_blocking_reason or "").lower()
+    assert "evidence-backed pricing research is required" in (listing.processing_blocking_reason or "").lower()
+    assert "fresh preflight" in (listing.processing_blocking_reason or "").lower()
     assert "RYOBI" in (listing.title or "")
     assert "LINK" in (listing.title or "")
     assert ((listing.source_metadata or {}).get("recovery") or {}).get("image_identity_v1", {}).get("identity", {}).get("brand") == "RYOBI"

@@ -53,7 +53,14 @@ def test_open_circuit_denies_unrelated_workloads(db_session):
         assert result["status"] == "PROVIDER_CIRCUIT_OPEN"
 
 
-def test_timeline_scoped_admission_requires_enabled_policy_and_tracks_both_budgets(db_session):
+def test_timeline_scoped_admission_requires_enabled_policy_and_tracks_both_budgets(db_session, monkeypatch):
+    from app.services import ai_guard
+
+    # This test covers durable budget reservations only. Explicitly model a
+    # verified complimentary-traffic environment, while keeping paid spend
+    # disabled; reserve_durable never performs a provider request.
+    monkeypatch.setattr(ai_guard.settings, "openai_complimentary_traffic_eligible", True)
+    monkeypatch.setattr(ai_guard.settings, "paid_openai_spend_allowed", False)
     circuit = AIProviderCircuit(id=1, state="OPEN", reason="emergency", retry_after=datetime(2099, 1, 1))
     policy = AIWorkloadAdmission(workload=AI_WORKLOAD_GOOGLE_PHOTO_TIMELINE, enabled=False, daily_cap_tokens=20_000)
     db_session.add_all([circuit, policy]); db_session.commit()
@@ -72,7 +79,12 @@ def test_timeline_scoped_admission_requires_enabled_policy_and_tracks_both_budge
     assert db_session.get(AIProviderCircuit, 1).state == "OPEN"
 
 
-def test_timeline_cap_denies_overrun(db_session):
+def test_timeline_cap_denies_overrun(db_session, monkeypatch):
+    from app.services import ai_guard
+
+    # Exercise quota enforcement under eligible complimentary traffic only.
+    monkeypatch.setattr(ai_guard.settings, "openai_complimentary_traffic_eligible", True)
+    monkeypatch.setattr(ai_guard.settings, "paid_openai_spend_allowed", False)
     db_session.add_all([
         AIProviderCircuit(id=1, state="OPEN", reason="emergency", retry_after=datetime(2099, 1, 1)),
         AIWorkloadAdmission(workload=AI_WORKLOAD_GOOGLE_PHOTO_TIMELINE, enabled=True, daily_cap_tokens=10_000),
