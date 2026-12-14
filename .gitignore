@@ -13,3 +13,5 @@ frontend/.next/
 bridge/app/__pycache__/
 bridge/data/
 .DS_Store
+# Local automation bridge runtime stores; keep their contents out of source releases.
+/data/
