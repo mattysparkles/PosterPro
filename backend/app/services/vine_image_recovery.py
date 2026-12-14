@@ -40,7 +40,10 @@ def mark_listing_image_recovery_attention(db: Session, job: VineImageRecoveryJob
     db.add(listing)
 
 
-def enqueue_recovery(db: Session, *, user_id: int, asin: str | None, title_hint: str | None = None, listing_id: int | None = None) -> VineImageRecoveryJob:
+def enqueue_recovery(
+    db: Session, *, user_id: int, asin: str | None, title_hint: str | None = None,
+    listing_id: int | None = None, explicit_retry: bool = False,
+) -> VineImageRecoveryJob:
     asin = str(asin or "").strip().upper() or None
     if asin and (len(asin) != 10 or not asin.isalnum()):
         raise ValueError("ASIN must be a valid 10-character identifier when supplied")
@@ -107,7 +110,27 @@ def enqueue_recovery(db: Session, *, user_id: int, asin: str | None, title_hint:
         raise RuntimeError("Unable to create or retrieve the Vine image recovery job")
     if title_hint and not job.title_hint:
         job.title_hint = title_hint
-    if job.status in {"failed", "unavailable", "manual_review_required"} and job.attempts < MAX_ATTEMPTS:
+    if explicit_retry and job.status in {"failed", "unavailable", "manual_review_required", "review_required"}:
+        # A scheduled reconciliation must never recycle permanent review rows.
+        # A deliberate operator retry starts a new bounded attempt series while
+        # retaining the previous outcome and candidates in the job evidence.
+        prior_attempts = int(job.attempts or 0)
+        evidence = job.page_evidence_json if isinstance(job.page_evidence_json, dict) else {}
+        history = list(evidence.get("operator_retry_history") or [])
+        history.append({
+            "requested_at": datetime.utcnow().isoformat(),
+            "prior_status": job.status,
+            "prior_attempts": prior_attempts,
+            "prior_error": str(job.last_error or "")[:500],
+            "reason": "operator_selected_image_recovery_retry",
+        })
+        evidence["operator_retry_history"] = history[-20:]
+        job.page_evidence_json = evidence
+        job.status = "pending"
+        job.attempts = 0
+        job.next_attempt_at = datetime.utcnow()
+        job.last_error = f"Operator requested a new bounded recovery attempt after {history[-1]['prior_status']} ({prior_attempts} prior attempts)."
+    elif job.status in {"failed", "unavailable"} and job.attempts < MAX_ATTEMPTS:
         job.status = "pending"
         job.next_attempt_at = datetime.utcnow() + timedelta(minutes=10)
     return job

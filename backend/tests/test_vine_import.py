@@ -269,7 +269,7 @@ def test_vine_image_recovery_jobs_are_idempotent_per_listing_and_support_title_o
     assert title_only.title_hint == "Exact product name 4-pack"
 
 
-def test_vine_recovery_reconciliation_reopens_bounded_manual_review_job(db_session):
+def test_vine_scheduled_reconciliation_does_not_reopen_manual_review_job(db_session):
     from app.services.vine_image_recovery import enqueue_recovery
 
     user = User(email=f"vine-retry-{uuid4()}@example.com", role="owner", is_admin=True)
@@ -288,8 +288,42 @@ def test_vine_recovery_reconciliation_reopens_bounded_manual_review_job(db_sessi
     resumed = enqueue_recovery(db_session, user_id=user.id, asin=job.asin, title_hint=listing.title, listing_id=listing.id)
 
     assert resumed.id == job.id
+    assert resumed.status == "manual_review_required"
+
+
+def test_vine_operator_retry_reopens_exhausted_review_job_and_keeps_audit_history(db_session):
+    from app.services.vine_image_recovery import enqueue_recovery
+
+    user = User(email=f"vine-explicit-retry-{uuid4()}@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(user_id=user.id, source_type="amazon_vine", title="Retry after review")
+    db_session.add(listing)
+    db_session.flush()
+    job = VineImageRecoveryJob(
+        user_id=user.id, listing_id=listing.id, asin="B000000097",
+        title_hint=listing.title, status="manual_review_required", attempts=4,
+        last_error="Source session expired", page_evidence_json={"candidate_count": 2},
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    resumed = enqueue_recovery(
+        db_session, user_id=user.id, asin=job.asin, title_hint=listing.title,
+        listing_id=listing.id, explicit_retry=True,
+    )
+
+    assert resumed.id == job.id
     assert resumed.status == "pending"
+    assert resumed.attempts == 0
     assert resumed.next_attempt_at is not None
+    assert resumed.page_evidence_json["candidate_count"] == 2
+    history = resumed.page_evidence_json["operator_retry_history"][-1]
+    assert history["prior_status"] == "manual_review_required"
+    assert history["prior_attempts"] == 4
+    assert history["prior_error"] == "Source session expired"
+    assert history["reason"] == "operator_selected_image_recovery_retry"
+    assert history["requested_at"]
 
 
 def test_vine_recovery_staging_batch_enqueues_twenty_prime_placeholders_without_publication(db_session):
@@ -324,7 +358,7 @@ def test_vine_recovery_staging_batch_enqueues_twenty_prime_placeholders_without_
         include_archived=False, limit=20,
     )
 
-    assert result == {"eligible": 20, "created": 20, "already_queued": 0,
+    assert result == {"eligible": 20, "created": 20, "reopened": 0, "already_queued": 0,
                       "recovered_from_cache": 0,
                       "has_usable_media": 0, "missing_asin": 0,
                       "title_only_jobs_created": 0, "archived": 0}

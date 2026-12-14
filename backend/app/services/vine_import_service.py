@@ -3593,6 +3593,7 @@ class VineImportService:
         *,
         user_id: int,
         listing_ids: list[int] | None = None,
+        explicit_retry: bool = False,
         since_order_date: date | None = None,
         include_archived: bool = False,
         limit: int = 250,
@@ -3631,7 +3632,7 @@ class VineImportService:
         from app.services.image_quality import PRIME_LOGO_SHA256, is_known_prime_placeholder, validate_image_file
         from app.services.vine_image_recovery import enqueue_recovery
 
-        result = {"eligible": 0, "created": 0, "already_queued": 0, "has_usable_media": 0, "recovered_from_cache": 0,
+        result = {"eligible": 0, "created": 0, "reopened": 0, "already_queued": 0, "has_usable_media": 0, "recovered_from_cache": 0,
                   "missing_asin": 0, "title_only_jobs_created": 0, "archived": 0}
         for listing, item in latest.values():
             if not include_archived and self._is_archived_vine_listing(listing):
@@ -3704,20 +3705,24 @@ class VineImportService:
                 result["missing_asin"] += 1
                 continue
             result["eligible"] += 1
-            existing_query = select(VineImageRecoveryJob.id).where(VineImageRecoveryJob.user_id == user_id)
+            existing_query = select(VineImageRecoveryJob).where(VineImageRecoveryJob.user_id == user_id)
             existing_query = existing_query.where(VineImageRecoveryJob.asin == asin) if asin else existing_query.where(
                 VineImageRecoveryJob.asin.is_(None), VineImageRecoveryJob.listing_id == listing.id,
             )
-            before = db.execute(existing_query).scalar_one_or_none()
+            before_job = db.execute(existing_query.order_by(VineImageRecoveryJob.id.desc())).scalars().first()
+            before_status = before_job.status if before_job else None
             job = enqueue_recovery(
                 db, user_id=user_id, asin=asin,
                 title_hint=title_hint,
                 listing_id=listing.id,
+                explicit_retry=explicit_retry,
             )
-            if before is None:
+            if before_job is None:
                 result["created"] += 1
                 if asin is None:
                     result["title_only_jobs_created"] += 1
+            elif explicit_retry and before_status in {"failed", "unavailable", "manual_review_required", "review_required"} and job.status == "pending":
+                result["reopened"] += 1
             else:
                 result["already_queued"] += 1
                 # An existing row can have been created before its listing was

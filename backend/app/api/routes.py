@@ -2761,6 +2761,7 @@ def enqueue_vine_listing_image_recovery(
         raise HTTPException(status_code=404, detail="One or more selected Vine listings are unavailable.")
     result = vine_import_service.enqueue_missing_vine_image_recovery_jobs(
         db, user_id=current_user.id, listing_ids=listing_ids, include_archived=False, limit=25,
+        explicit_retry=True,
     )
     db.commit()
     return {**result, "listing_ids": listing_ids, "batch_limit": 25}

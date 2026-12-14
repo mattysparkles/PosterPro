@@ -1903,7 +1903,8 @@ export default function ListingsPage() {
       await reload();
       const reused = Number(result?.recovered_from_cache || 0);
       const queued = Number(result?.created || 0);
-      toast.success(`${reused} item${reused === 1 ? '' : 's'} restored from local media; ${queued} recovery job${queued === 1 ? '' : 's'} queued.`);
+      const retried = Number(result?.reopened || 0);
+      toast.success(`${reused} item${reused === 1 ? '' : 's'} restored from local media; ${queued + retried} recovery job${queued + retried === 1 ? '' : 's'} queued (${retried} prior terminal job${retried === 1 ? '' : 's'} explicitly retried).`);
     } catch (error) {
       toast.error(error?.message || 'Could not queue Vine image recovery.');
     } finally {
