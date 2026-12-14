@@ -263,6 +263,7 @@ def _captured_research_comps(db: Session, listing: Listing) -> list[dict]:
             "source_label": f"eBay {status.replace('_', ' ').lower()}",
             "source_record_id": source_id or None, "evidence_type": row.evidence_type,
             "verification_status": status, "evidence_provenance": row.evidence_provenance or {},
+            "operator_capture": row.evidence_type == "OPERATOR_CLIPBOARD_CAPTURE",
             "sold_evidence_verified": status == "VERIFIED_SOLD",
         })
     return comps
@@ -530,6 +531,20 @@ class PricingResearchService:
     def _score_comp(self, listing: Listing, comp: dict, *, listing_tokens: set[str], identifiers: dict[str, str]) -> dict:
         comp_tokens = set(comp.get("normalized_title_tokens") or [])
         comp_identifiers = comp.get("matched_identifiers") if isinstance(comp.get("matched_identifiers"), dict) else {}
+        if comp.get("operator_capture"):
+            # Operator-copied results need explicit title support for the model
+            # and key variants before they can influence a valuation. Missing
+            # those clues is ambiguous, so retain the row for review only.
+            for key in ("model", "mpn", "capacity", "size", "variant", "generation", "pack count"):
+                expected = _tokens(identifiers.get(key))
+                if expected and not expected.issubset(comp_tokens):
+                    return {
+                        **comp, "relevance_score": 0.0, "confidence": 0.0,
+                        "include": False, "included": False, "excluded": True,
+                        "reason_included": None,
+                        "reason_excluded": f"operator-copied result title does not confirm the listing {key}",
+                        "mismatch_flags": [f"{key}_not_confirmed"],
+                    }
         score = 0.18
         reasons: list[str] = []
         mismatch_flags: list[str] = []

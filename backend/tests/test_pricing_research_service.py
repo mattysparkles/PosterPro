@@ -105,6 +105,13 @@ def test_operator_attested_clipboard_sold_is_distinct_from_verified_market_evide
         evidence_type="OPERATOR_CLIPBOARD_CAPTURE", verification_status="OPERATOR_ATTESTED_SOLD",
         match_confidence=0, match_reason="Awaiting service scoring", product_identifiers={},
         evidence_provenance={"capture_method": "operator_clipboard_selection", "operator_attested_sold": True}))
+    db_session.add(PricingResearchComparable(
+        session_id=session.id, listing_id=listing.id, source_record_id="123456789013",
+        title="Keurig K-Select Coffee Maker", price=70, shipping_price=0, currency="USD",
+        condition="Used", source_url="https://www.ebay.com/itm/123456789013",
+        evidence_type="OPERATOR_CLIPBOARD_CAPTURE", verification_status="OPERATOR_ATTESTED_SOLD",
+        match_confidence=0, match_reason="Awaiting service scoring", product_identifiers={},
+        evidence_provenance={"capture_method": "operator_clipboard_selection", "operator_attested_sold": True}))
     db_session.commit()
     result = PricingResearchService().build_research(db_session, listing)
     assert result["operator_attested_sold_comp_count"] == 1
@@ -112,6 +119,8 @@ def test_operator_attested_clipboard_sold_is_distinct_from_verified_market_evide
     comp = next(row for row in result["included_comps"] if row.get("source_record_id") == "123456789012")
     assert comp["verification_status"] == "OPERATOR_ATTESTED_SOLD"
     assert result["provenance"] == "operator_attested_sold_comps"
+    rejected = next(row for row in result["excluded_comps"] if row.get("source_record_id") == "123456789013")
+    assert "model" in rejected["reason_excluded"]
 
 
 def test_underpricing_leave_acknowledges_current_evidence_without_price_change(db_session, monkeypatch):
