@@ -2,7 +2,7 @@
 
 Updated: 2026-12-14 UTC
 
-> **Current continuation note (2026-12-15):** Owner confirmed all Vine items classified Archived were intentionally removed from sale. Preserve all 662; do not reactivate, review, or publish them. Canonical source has an uncommitted fix that changes the 527 stale Processing labels to 411 Ready for Approval, 137 Needs Attention, and 0 Processing when evaluated against the production DB through the real Listings route under read-only PostgreSQL. See the latest continuation section in `P0_VINE_REVENUE_REMEDIATION_LEDGER.md` for root causes, approval guard, corrected image audit, and eBay evidence. Focused tests passed; full regression/release gates remain in progress. Production remains on `6b8a1dac6c95` until verified activation.
+> **Current continuation note (2026-12-15):** Owner confirmed all Vine items classified Archived were intentionally removed from sale. Preserve all 662; do not reactivate, review, or publish them. Processing/readiness fixes are committed as `e8d705bab4fabf8f6db6b5903148a7cb7d3e6d2a` and production deployed as release `posterpro-20261215T122432Z-e8d705bab4fa`. The production-backed Listings route classified active Vine inventory as 411 Ready for Approval, 137 Needs Attention, and 0 Processing. All 662 archive-classifier records remain excluded. See the latest continuation section in `P0_VINE_REVENUE_REMEDIATION_LEDGER.md` for root causes, approval guard, corrected image audit, and eBay evidence. Build, regression, migration-ledger, release preflight, activation, and public health gates passed. Authenticated card-level browser verification and live marketplace publication remain outstanding.
 
 ## Resume here
 

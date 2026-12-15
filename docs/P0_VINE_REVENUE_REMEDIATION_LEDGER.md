@@ -128,7 +128,7 @@ The 538 Vine rows carrying legacy `needs_review=true` flags were reconciled agai
 - Automation bridge suite: **22 passed** (`bridge/tests`).
 - `git diff --check` passed. Ignored runtime data, local database, and storage paths were preserved; no reset, clean, stash, or data deletion was performed.
 - Production verification remains read-only: active Vine route counts remain 411 Ready for Approval, 137 Needs Attention, and 0 Processing; the 711 sold/archived/closed exclusions were not acted upon. Authenticated browser card rendering is still not verified because no production operator session is available in this execution context.
-- Source changes are not yet committed or deployed. Release build/promotion/activation remain pending clean commit, push, hosted CI, release candidate checks, and disk/rollback preflight.
+- At the time of this interim note, source changes were not committed or deployed. They were later committed, pushed, passed hosted CI and release gates, and activated as recorded below.
 - No eBay, Facebook, Mercari, or Timeline publication was attempted. Real eBay publication remains blocked on current provider reconciliation and a new explicit item-level operator approval. Marketplace outcome counts remain zero for this continuation.
 
 ## Owner clarification and processing recovery continuation — 2026-12-15
@@ -143,7 +143,7 @@ The 538 Vine rows carrying legacy `needs_review=true` flags were reconciled agai
 - Read-only production evidence found no active lease, future retry, or active preflight job for any of the 527 records.
 - Root-cause grouping: 472 were stale image/preflight requirement markers with no worker/retry; 51 were stale or blocked marketplace-preflight state with no job; 4 were orphaned `queued`/`preflight` labels with no durable job. The old classifier's preflight shortcut and persisted blocker markers incorrectly treated these as Processing.
 - Source fix requires recent durable preflight-job timestamps, a live lease, or scheduled retry before reporting Processing. Historical stage/error text and bare queued flags no longer qualify. Completed products with title, complete canonical identity/copy, and an associated non-rejected local photo can reach human review while marketplace blockers remain intact.
-- Production DB was queried using the canonical route code over a connection with PostgreSQL `default_transaction_read_only=on`, identity `posterpro` / `postgres`. Result for active Vine inventory: **411 review, 137 needs attention, 0 processing**. An actual in-process GET `/listings?source_type=amazon_vine&queue=review` returned HTTP 200 and 411 total; `needs_attention` returned 137; `processing` returned 0. This is production-data/backend-route verification, not an authenticated browser session.
+- Production DB identity was verified as `posterpro` / `postgres`; its session default is writable, so route verification used an explicitly READ ONLY transaction. Result for active Vine inventory: **411 review, 137 needs attention, 0 processing**. In-process GETs to `/listings?source_type=amazon_vine&queue=review`, `needs_attention`, and `processing` returned HTTP 200 with totals 411, 137, and 0. This is production-data/backend-route verification, not an authenticated browser session.
 - The original 662 archived records were not included in this continuation's transition work; no inventory, prices, images, or marketplace state were modified.
 
 ### Review approval vs. publication authorization
@@ -166,5 +166,14 @@ The 538 Vine rows carrying legacy `needs_review=true` flags were reconciled agai
 
 ### Current source/release state
 
-- Canonical source contains pending changes in readiness classification, blocked-review authorization, archived Vine reimport protection, and regression tests. Focused checks passed; the full backend gate and immutable release process are pending. Production remains on `posterpro-20261215T065454Z-6b8a1dac6c95` / `6b8a1dac6c95f931e84130dfa04982ab8475c24c` until those gates complete.
+- At the time of this checkpoint, canonical source contained pending changes. These were subsequently committed as `e8d705bab4fabf8f6db6b5903148a7cb7d3e6d2a` and deployed in release `posterpro-20261215T122432Z-e8d705bab4fa` as recorded below.
 - No newest Vine spreadsheet was supplied. Facebook still needs a fresh operator browser authorization to collect seller-form leaves; Mercari still needs live form confirmation; no real Timeline or marketplace publication occurred.
+
+### Production release activated — 2026-12-15
+
+- Canonical application commit: `e8d705bab4fabf8f6db6b5903148a7cb7d3e6d2a`, pushed to `origin/main`. Hosted GitHub Actions run 431 completed successfully.
+- Production release activated: `posterpro-20261215T122432Z-e8d705bab4fa`, frontend build ID `63EU42IwHiHTPfocxwXd5`, schema version `20261213_pricing_research_sessions.sql`. Previous active release `posterpro-20261215T065454Z-6b8a1dac6c95` remains intact as rollback target. Release retention was explicitly skipped; no artifacts were deleted.
+- Candidate gates passed: backend `1,217 passed, 3 skipped`; bridge `22 passed`; frontend production build and required CSS verification; frontend tests `67 passed`; extension tests `214 passed`; runtime import/preflight (407 backend routes); isolated bridge health; and checksum verification.
+- Promotion matched all five candidate migration checksums against the existing production migration ledger. No production migration was run. Production activation passed the scripted public API and frontend health checks with automatic rollback available.
+- After activation, all nine configured backend/frontend/worker/bridge systemd services reported active. Public `/api/health` returned `ok=true` and `database_ready=true`; `/listings` returned HTTP 200; `/frontend-deployment` reported the deployed SHA and build ID above. These are service and route checks; an authenticated browser session for human-visible card verification was unavailable.
+- A redundant post-activation recount was stopped after it began consuming a CPU core. It used explicit READ ONLY transactions and made no mutations. Previously recorded production-backed queue totals remain 411 Ready for Approval, 137 Needs Attention, and 0 Processing. No prices, images, archive flags, listings, marketplace offers, or publication records were changed.
