@@ -76,3 +76,46 @@ Read-only production Vine import-row reconciliation: 7,361 of 7,499 unlinked row
 Production services before deployment are healthy (`/health` and `/listings` return 200), but current frontend remains Next 14.2.20. Specialized workers are active. The latest Vine worker sweep reports 723 usable-media listings, 8 terminal recovery jobs, and zero pending. New finding: the bounded selected retry did not reopen capped terminal jobs. A correction is underway to allow a fresh bounded attempt only after explicit operator selection while preserving previous attempts/candidates; scheduled scans do not reopen permanent review cases.
 
 Latest full backend/bridge evidence is for commit `abcd235`: 1,211 passed, 3 skipped; bridge 22 passed; Next 15.5.29 build and runtime preflight passed. Frontend Vitest 67, extension 214, bridge 22, audit 0 findings passed before this retry-only patch. GitHub run 427 for `a843110` was canceled by a subsequent push and its rerun remains in progress; final code needs its own hosted CI result. No production activation yet.
+
+## Production activation and verified state — 2026-12-15
+
+### Release and service verification
+
+- Activated immutable release `posterpro-20261215T065454Z-6b8a1dac6c95` from canonical commit `6b8a1dac6c95f931e84130dfa04982ab8475c24c` using the documented activation script and deployment lock. Release retention was explicitly skipped; all older artifacts and the prior rollback release remain preserved.
+- Exact-release validation: backend `1,212 passed, 3 skipped`; bridge `22 passed`; Next.js `15.5.29` build/CSS gate passed; runtime preflight passed with 407 backend routes, backend/dispatcher worker imports, isolated bridge health, exact five-migration production schema fingerprint `c3987afd005a1fb4acfda4601f9176fbb8492d54ef84e6c872f41fa5623f303a`. Hosted GitHub Actions run 429 concluded success.
+- All nine coordinated production service units are active. Public `/api/health` reports database ready; `/listings` returns 200. `/frontend-deployment` reports the deployed commit, build ID `LGJvp3HCqNyMT3k-UrWJ0`, and exact active release path. A real local Vine image thumbnail served with HTTP 200.
+- No inventory, price, listing image, approval, marketplace, or recovery-job rows were changed in this deployment. No live marketplace publish was attempted.
+
+### Post-activation production audit (read-only)
+
+| Vine lifecycle bucket | Listings |
+| --- | ---: |
+| Processing | 527 |
+| Needs Attention | 21 |
+| Ready for human approval | 0 |
+| Ready after explicit approval | 0 |
+| Published | 192 |
+| Archived | 662 |
+| Sold | 27 |
+| Policy blocked | 7 |
+| Provider retry | 6 |
+| **Total** | **1,442** |
+
+Stored status counts remain `PROCESSED=1,096`, `posted=159`, `archived=62`, `ready=62`, `draft=63`. These differ from the lifecycle buckets because status strings alone do not define readiness. The classifier is the same deployed Python classifier used by the Listings route. The dashboard API itself returned 401 without an authenticated operator session; the public `/listings` route and deployment identity returned 200, but an authenticated browser session was not available for interactive card verification. Thus the verified live Ready count remains zero. The deployed logic keeps unresolved data in Processing/Needs Attention rather than falsely declaring it publish-ready; no inventory was promoted merely to make the Ready count nonzero.
+
+The 538 Vine rows carrying legacy `needs_review=true` flags were reconciled against lifecycle and identity states: 484 classify Archived, 41 Published, and 13 Sold. None is an active unapproved review candidate. This explains why the earlier empty queue was not hiding a qualifying active Vine row after the classifier repair; the previously stale flags must not revive archived, sold, or already-published inventory.
+
+### Image and queue facts
+
+- 1,422/1,442 Vine listings have image references whose corresponding local files exist; 20 have no usable association. Two of those 20 have exact import-linked local media available for selected local recovery; the other 18 have no linked local file and require authorized source acquisition or operator intervention.
+- There are 137 terminal recovery jobs (`review_required=129`, `manual_review_required=8`) and zero pending jobs. Five manual-review jobs are directly linked to image-missing listings; no retry was triggered automatically. The operator-selected retry endpoint can reopen capped terminal jobs while preserving retry history.
+- 1,029 historical `storage/...` path values map to actual files below the configured storage root. The current frontend helper normalizes them to served `/media/...` URLs; sample derivative request returned 200. No stored path or image association was rewritten.
+- A production `/api/listings?...` request without an authenticated session returns 401. Do not describe the live UI as interactively verified until an operator session is available; only public route status, deployment identity, and production-backed classifier counts are verified here.
+
+### Remaining execution boundaries
+
+- The owner’s newest Vine spreadsheet was not present, so import totals for that file are not available. The importer remains ready for supported CSV/XLSX and emits durable per-row results; live file acceptance awaits the actual supplied sheet.
+- The 39 stale October eBay jobs remain untouched. No provider publish was requested or performed. A fresh approved item and successful provider reconciliation/readback are still required for live eBay acceptance.
+- Facebook seller-form taxonomy still requires a fresh paired browser authorization; the earlier 30 observed nodes do not prove any verified leaves. Mercari must stay in its operator-controlled supported form workflow; spreadsheet reference categories are not treated as live marketplace IDs.
+- No authorized real Timeline item was published. Google Photos to confirmed marketplace URL remains dependent on an operator-approved item and provider session.
+- The deployed application release is production verified for health, route, worker set, release identity, and real media serving. Queue classification is production-data verified, but authenticated UI card rendering and live marketplace publication acceptance remain unverified for the reasons above.
