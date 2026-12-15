@@ -357,8 +357,9 @@ def _compute_listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] |
     )).lower()
     if processing_state in {"publisher_path_unsupported", "publisher_unsupported"} or "publisher_path_unsupported" in blocking_text:
         return "publisher_unsupported"
-    if processing_state in {"retry", "needs_attention"} and str(getattr(listing, "processing_error_stage", "") or "").lower() == "preflight":
-        return "processing"
+    # A stale preflight stage/error marker is not an active task. Current
+    # canonical readiness checks the durable lease, retry timestamp, and
+    # recently dispatched preflight-job record before assigning Processing.
     if processing_state in {"remote_state_unknown", "reconciliation_required"} or any(token in blocking_text for token in ("remote_state_unknown", "reconciliation_required", "reconcile remote")):
         return "reconciliation"
     preflight_text = " ".join(
@@ -1425,8 +1426,14 @@ def _approve_listing_for_user(
     publish_ready = bool(ready_markets)
 
     source_metadata = dict(listing.source_metadata or {})
-    source_metadata["operator_approved_at"] = datetime.utcnow().isoformat() if publish_ready else None
-    source_metadata["operator_approved_by_user_id"] = current_user.id if publish_ready else None
+    reviewed_at = datetime.utcnow().isoformat()
+    source_metadata["human_review_approved_at"] = reviewed_at
+    source_metadata["human_review_approved_by_user_id"] = current_user.id
+    if publish_ready:
+        # This marker remains the explicit publication authorization consumed
+        # by the marketplace queue. Human review approval alone never grants it.
+        source_metadata["operator_approved_at"] = reviewed_at
+        source_metadata["operator_approved_by_user_id"] = current_user.id
     source_metadata["approval_attempted_at"] = datetime.utcnow().isoformat()
     if blockers_by_market:
         source_metadata["approval_blockers"] = blockers_by_market
@@ -1462,7 +1469,11 @@ def _approve_listing_for_user(
         listing.status = ListingStatus.ready
         listing.needs_review = False
     else:
-        listing.status = ListingStatus.draft
+        # Keep a prior publication authorization/status intact. For a first
+        # review that is blocked by destination requirements, retain the
+        # existing draft state and record the separate human-review decision.
+        if not source_metadata.get("operator_approved_at") and str(getattr(listing.status, "value", listing.status) or "").lower() not in {"ready", "published", "posted"}:
+            listing.status = ListingStatus.draft
         listing.needs_review = False
     listing.marketplace_data = normalize_marketplace_data(
         {

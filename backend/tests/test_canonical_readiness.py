@@ -120,6 +120,98 @@ def test_legacy_ebay_image_submission_gate_keeps_vine_out_of_ready_for_approval(
     assert any("image redistribution authorization" in str(reason).lower() for reason in result["destination_blocking_reasons"])
 
 
+def test_completed_vine_is_reviewable_without_fresh_marketplace_preflight(db_session):
+    user = User(email="vine-human-review-without-preflight@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        user=user,
+        status=ListingStatus.PROCESSED,
+        source_type="amazon_vine",
+        processing_state="needs_attention",
+        processing_stage="completed",
+        processing_error_stage="listing_images",
+        processing_blocking_reason=(
+            "eBay submission requires at least one approved seller photo or "
+            "authorized catalog/manufacturer image."
+        ),
+        title="Ryobi 29 inch replacement sprayer wand model 308628045",
+        description=(
+            "A replacement sprayer wand for compatible Ryobi pressure washers. "
+            "This 29 inch wand provides a direct replacement for a worn or damaged "
+            "part and is identified by model 308628045. The listing is for one wand. "
+            "Please compare the model and connection details with your equipment before purchase."
+        ),
+        quantity=1,
+        condition="New",
+        item_specifics={"Brand": "Ryobi", "Model": "308628045", "Length": "29 in"},
+        image_urls=["/media/amazon-vine/ryobi-wand-front.jpg"],
+        listing_images=[{
+            "storage_path": "/media/amazon-vine/ryobi-wand-front.jpg",
+            "source_platform": "amazon",
+            "operator_state": "approved",
+            "role": "primary",
+        }],
+        source_metadata={
+            "asin": "B0WANDTEST1",
+            "amazon_product_facts": {"brand": "Ryobi", "model": "308628045", "length": "29 in"},
+            "category_validation": {"status": "valid_local", "category_id": "123", "full_path": "Tools > Pressure Washer Parts"},
+        },
+        marketplace_data={"targets": ["ebay"]},
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    result = canonical_listing_readiness(listing)
+
+    assert result["queue"] == "NEEDS_REVIEW", {key: result.get(key) for key in ("canonical_product_complete", "human_review_ready", "blocking_reasons", "canonical_blocking_reasons", "destination_blocking_reasons", "attention_required", "processing", "queue")}
+    assert result["human_review_ready"] is True
+    assert result["review_required"] is True
+    assert result["publication_ready"] is False
+    assert result["publishable"] is False
+    assert result["processing"]["active"] is False
+
+
+def test_recent_durable_preflight_job_keeps_vine_in_processing(db_session):
+    user = User(email="vine-active-preflight-processing@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        user=user,
+        status=ListingStatus.PROCESSED,
+        source_type="amazon_vine",
+        processing_state="complete",
+        title="Ryobi 29 inch replacement sprayer wand model 308628045",
+        description=(
+            "A replacement sprayer wand for compatible Ryobi pressure washers. "
+            "This 29 inch wand provides a direct replacement for a worn or damaged "
+            "part and is identified by model 308628045. The listing is for one wand. "
+            "Please compare the model and connection details with your equipment before purchase."
+        ),
+        quantity=1,
+        condition="New",
+        item_specifics={"Brand": "Ryobi", "Model": "308628045", "Length": "29 in"},
+        image_urls=["/media/amazon-vine/ryobi-wand-front.jpg"],
+        listing_images=[{"storage_path": "/media/amazon-vine/ryobi-wand-front.jpg", "operator_state": "approved", "role": "primary"}],
+        source_metadata={"asin": "B0WANDTEST2", "amazon_product_facts": {"brand": "Ryobi", "model": "308628045"}},
+        marketplace_data={
+            "targets": ["ebay"],
+            "marketplace_preflight_jobs": {"by_marketplace": {"ebay": {
+                "status": "queued", "queue": "posterpro-preflight", "queued_at": datetime.now(UTC).isoformat(),
+            }}},
+        },
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    result = canonical_listing_readiness(listing)
+
+    assert result["queue"] == "PROCESSING", {key: result.get(key) for key in ("canonical_product_complete", "human_review_ready", "blocking_reasons", "canonical_blocking_reasons", "destination_blocking_reasons", "attention_required", "processing", "queue")}
+    assert result["human_review_ready"] is False
+
+
 def _preflight(status="ready", blockers=None, *, category_id="123", **extra):
     return {
         "status": status,
@@ -297,8 +389,8 @@ def test_complete_import_with_missing_preflight_waits_for_automatic_check_withou
         marketplace_data={"targets": ["ebay"]},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "PROCESSING"
-    assert result["review_required"] is False
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["review_required"] is True
     assert result["publishable"] is False
     assert result["destination_preflight_pending"] is True
     assert not any("run a fresh marketplace preflight" in reason.lower() for reason in result["blocking_reasons"])
@@ -313,10 +405,11 @@ def test_queued_destination_preflight_is_processing_not_attention(db_session):
         listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
         condition_data={"operator_review_required": False}, shipping_profile={"manual_measurement_needed": False},
         source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}},
-        marketplace_data={"targets": ["ebay"], "marketplace_preflight_jobs": {"by_marketplace": {"ebay": {"status": "queued"}}}},
+        marketplace_data={"targets": ["ebay"], "marketplace_preflight_jobs": {"by_marketplace": {"ebay": {"status": "queued", "queued_at": datetime.now(UTC).isoformat()}}}},
     )
     result = canonical_listing_readiness(listing)
     assert result["queue"] == "PROCESSING"
+    assert result["processing"]["active"] is True
     assert result["destination_preflight_pending"] is True
     assert result["review_required"] is False
     assert not any("preflight" in str(reason).lower() for reason in result["blocking_reasons"])
@@ -424,7 +517,8 @@ def test_processing_listing_is_not_publishable_or_needs_review(db_session):
     result = canonical_listing_readiness(listing, marketplace="facebook")
     assert result["processing_complete"] is False
     assert result["publishable"] is False
-    assert result["queue"] == "PROCESSING"
+    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["processing"]["active"] is False
 
 
 def test_queued_google_enrichment_blockers_remain_processing_not_attention(db_session):
@@ -599,7 +693,7 @@ def test_vine_missing_price_is_attention_with_simple_set_price_action(db_session
         marketplace_data={"targets":["ebay"], "pricing_analysis":{"provenance":"vine_etv_fallback"}},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["queue"] == "NEEDS_REVIEW"
     assert result["human_review_ready"] is True
     assert result["publication_ready"] is False
     assert result["publishable"] is False
@@ -643,7 +737,8 @@ def test_vine_without_selected_destination_remains_human_reviewable(db_session):
         marketplace_data={},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["human_review_ready"] is True
     assert result["reviewable_destinations"] == []
     assert any("select an intended marketplace" in reason.lower() for reason in result["blocking_reasons"])
 
@@ -663,8 +758,67 @@ def test_under_25_cached_ebay_seller_paid_shipping_is_not_reviewable(db_session)
         }})}}},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "PROCESSING"
+    assert result["queue"] == "NEEDS_ATTENTION"
     assert result["human_review_ready"] is False
+
+
+def test_route_does_not_treat_stale_preflight_error_as_active_processing():
+    listing = Listing(
+        user_id=2,
+        status=ListingStatus.PROCESSED,
+        source_type="amazon_vine",
+        processing_state="needs_attention",
+        processing_stage="preflight",
+        processing_error_stage="preflight",
+        processing_blocking_reason="Description contains source-page policy or navigation text",
+        title="Acme Model XR-20 Portable Water Pump",
+        description=(
+            "Acme Model XR-20 portable water pump with a compact housing for transfer and utility use. "
+            "The exact unit represented here is one new XR-20 pump. Confirm the published model and "
+            "dimensions against your installation before purchase."
+        ),
+        quantity=1,
+        item_specifics={"Brand": "Acme", "Model": "XR-20", "Type": "Water Pump"},
+        image_urls=["/media/amazon-vine/acme-xr20.jpg"],
+        listing_images=[{"storage_path": "/media/amazon-vine/acme-xr20.jpg", "operator_state": "approved", "role": "primary"}],
+        source_metadata={"asin": "B0XR20TEST", "amazon_product_facts": {"brand": "Acme", "model": "XR-20"}},
+        marketplace_data={"targets": ["ebay"]},
+    )
+
+    assert _compute_listing_bucket(listing) == "needs_attention"
+
+
+def test_queued_preflight_stage_without_a_durable_job_does_not_claim_processing(db_session):
+    user = User(email="vine-orphaned-queued-preflight@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        user=user,
+        status=ListingStatus.PROCESSED,
+        source_type="amazon_vine",
+        processing_state="queued",
+        processing_stage="preflight",
+        title="Acme Model XR-20 Portable Water Pump",
+        description=(
+            "Acme Model XR-20 portable water pump with a compact housing for transfer and utility use. "
+            "The exact unit represented here is one new XR-20 pump. Confirm the published model and "
+            "dimensions against your installation before purchase."
+        ),
+        quantity=1,
+        item_specifics={"Brand": "Acme", "Model": "XR-20", "Type": "Water Pump"},
+        image_urls=["/media/amazon-vine/acme-xr20.jpg"],
+        listing_images=[{"storage_path": "/media/amazon-vine/acme-xr20.jpg", "operator_state": "approved", "role": "primary"}],
+        source_metadata={"asin": "B0XR20TEST2", "amazon_product_facts": {"brand": "Acme", "model": "XR-20"}},
+        marketplace_data={"targets": ["ebay"]},
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    result = canonical_listing_readiness(listing)
+
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["human_review_ready"] is True
     assert result["publishable"] is False
     assert result["reviewable_destinations"] == []
 
@@ -814,8 +968,8 @@ def test_stale_passing_destination_is_not_reviewable(db_session):
         marketplace_data={"targets":["ebay"], "marketplace_preflight":{"by_marketplace":{"ebay":stale}}},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "PROCESSING"
-    assert result["review_required"] is False
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["review_required"] is True
 
 
 def test_photo_derived_price_requires_eligible_comparable_evidence_or_operator_lock(db_session):
@@ -952,14 +1106,14 @@ def test_vine_generic_identity_with_source_facts_remains_processing(db_session):
         source_metadata={"amazon_product_facts": {"title": "Specific Commercial Product", "feature_bullets": ["Verified feature one", "Verified feature two"]}},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "PROCESSING"
-    assert result["attention_required"] is False
+    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["attention_required"] is True
 
 
-def test_vine_semantic_category_without_verified_leaf_stays_processing_until_publishable(db_session):
+def test_vine_semantic_category_without_verified_leaf_remains_human_reviewable(db_session):
     user = User(email="readiness-vine-semantic-category@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
-        user_id=user.id, source_type="amazon_vine", processing_state="retry", needs_review=False,
+        user_id=user.id, source_type="amazon_vine", status=ListingStatus.draft, processing_state="retry", needs_review=False,
         title="Portable inkjet marking printer",
         description="A portable inkjet marking printer with a touchscreen for printing clear product labels.\n\nKEY DETAILS\n• Handheld inkjet printer\n• 4.3-inch touchscreen\n\nReview the photos for included accessories and order while available.",
         category_suggestion="Business & Industrial > Printing & Graphic Arts > Portable Inkjet Printers",
@@ -968,11 +1122,12 @@ def test_vine_semantic_category_without_verified_leaf_stays_processing_until_pub
     )
     result = canonical_listing_readiness(listing)
     ebay = canonical_listing_readiness(listing, marketplace="ebay")
-    # A human-readable category path is not enough for a review row: the
-    # publish path needs a verified leaf ID.  Surfacing it as reviewable would
-    # recreate the "looks ready, then blocks on publish" failure.
+    # A human-readable path is not an eBay category ID, but the item remains
+    # available for human review while that marketplace requirement is shown.
     assert result["canonical_product_complete"] is True
-    assert result["queue"] == "PROCESSING"
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["human_review_ready"] is True
+    assert result["attention_required"] is False
     assert ebay["publishable"] is False
     assert any("eBay category ID" in reason for reason in ebay["blocking_reasons"])
 
@@ -1016,7 +1171,7 @@ def test_destination_preflight_blocker_is_scoped_to_destination(db_session):
     assert facebook["attention_required"] is True
 
 
-def test_stale_ebay_image_rejection_does_not_override_canonical_image_readiness(db_session):
+def test_stale_ebay_image_rejection_keeps_complete_vine_visible_for_human_review(db_session):
     user = User(email="readiness-image-destination@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="amazon_vine", processing_state="complete", needs_review=True,
@@ -1032,7 +1187,7 @@ def test_stale_ebay_image_rejection_does_not_override_canonical_image_readiness(
     _stamp_current_preflight(listing)
     result = canonical_listing_readiness(listing, marketplace="ebay")
     assert result["canonical_product_complete"] is True
-    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["queue"] == "NEEDS_REVIEW"
     assert any("image" in reason.lower() for reason in result["destination_blocking_reasons"])
     assert not any("image" in reason.lower() for reason in result["canonical_blocking_reasons"])
 
@@ -1084,8 +1239,8 @@ def test_missing_destination_preflight_is_automatically_pending_without_manual_b
         marketplace_data={"targets": ["ebay", "facebook"]},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "PROCESSING"
-    assert result["processing_complete"] is False
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["processing_complete"] is True
     assert result["publishable"] is False
     assert result["attention_required"] is False
     assert result["destination_preflight_pending"] is True

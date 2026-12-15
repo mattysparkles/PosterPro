@@ -3496,15 +3496,15 @@ def test_vine_finalization_recomputes_stale_blockers_before_review_queue(db_sess
     db_session.refresh(listing)
     cached = listing.marketplace_data["marketplace_preflight"]["by_marketplace"]["ebay"]
     assert result["results"][0]["blockers"] == []
-    assert listing.processing_state == "retry"
-    assert listing.needs_review is False
-    assert "current check" in listing.processing_blocking_reason
+    assert listing.processing_state == "complete"
+    assert listing.needs_review is True
+    assert listing.processing_blocking_reason is None
     assert cached["status"] == "ready_with_warnings" and cached["blockers"] == []
     from app.services.canonical_readiness import canonical_listing_readiness
     readiness = canonical_listing_readiness(listing)
-    assert readiness["review_required"] is False
+    assert readiness["review_required"] is True
     assert readiness["destination_preflight_pending"] is True
-    assert _listing_bucket(listing) == "processing"
+    assert _listing_bucket(listing) == "review"
 
 
 def test_vine_mirror_dimensions_map_amazon_length_to_required_ebay_height(db_session, monkeypatch):
@@ -3554,10 +3554,10 @@ def test_vine_mirror_dimensions_map_amazon_length_to_required_ebay_height(db_ses
     assert listing.item_specifics["Item Height"] == "36 in"
     assert listing.item_specifics["Item Width"] == "24 in"
     assert listing.marketplace_data["ebay_item_specifics_provenance"]["Item Height"] == "amazon_product_dimensions_category_mapping"
-    assert listing.processing_state == "retry" and listing.needs_review is False
+    assert listing.processing_state == "complete" and listing.needs_review is True
 
 
-def test_vine_stale_or_ineligible_image_preflight_is_not_routed_to_ready_for_approval():
+def test_vine_stale_or_ineligible_image_preflight_does_not_claim_active_processing():
     from datetime import UTC, datetime
     from app.api.routes import _listing_bucket
 
@@ -3599,7 +3599,7 @@ def test_vine_stale_or_ineligible_image_preflight_is_not_routed_to_ready_for_app
     build_marketplace_payload(listing, "ebay")
     preflight["execution_payload_hash"] = compute_payload_hash(build_marketplace_payload(listing, "ebay"))
 
-    assert _listing_bucket(listing) == "processing"
+    assert _listing_bucket(listing) == "review"
 
 
 def test_vine_discovery_exception_preserves_draft_and_continues_batch(db_session, monkeypatch):
@@ -3662,6 +3662,9 @@ def test_vine_missing_images_remain_retryable_draft_not_needs_attention(db_sessi
     assert result["count"] == 1
     assert listing.status == ListingStatus.draft
     assert listing.processing_state == "retry"
+    assert listing.processing_stage == "image_enrichment"
+    assert listing.processing_next_retry_at is not None
+    assert "image" in listing.processing_blocking_reason.lower()
     assert listing.processing_stage == "image_enrichment"
     assert listing.needs_review is False
     assert listing.processing_blocking_reason == "No images attached"
@@ -3840,7 +3843,7 @@ def test_vine_finalization_preserves_prior_non_etv_price_when_amazon_fetch_is_em
     db_session.refresh(listing)
 
     assert result["results"][0]["blockers"] == []
-    assert listing.processing_state == "retry" and listing.needs_review is False
+    assert listing.processing_state == "complete" and listing.needs_review is True
     assert listing.listing_price == 12.5
     pricing = listing.marketplace_data["pricing_analysis"]
     assert pricing["provenance"] == "durable_prior_listing_price_unverified"
@@ -3979,6 +3982,48 @@ def test_vine_auto_build_processes_only_new_rows(db_session, monkeypatch):
     new_item = next(item for item in batch_b_items if item.asin == "B000CSV002")
     assert duplicate_item.listing_id is None
     assert new_item.listing_id is not None
+
+
+def test_reimported_archived_vine_listing_is_never_reactivated(db_session):
+    user = User(email=f"vine-archived-reimport-{uuid4()}@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    service = VineImportService()
+    batch = service.create_batch_from_upload(
+        db_session,
+        current_user=user,
+        filename="vine.csv",
+        file_bytes=build_sample_csv(),
+        reference_date=date(2026, 5, 5),
+    )
+    item = db_session.query(VineImportItem).filter(VineImportItem.batch_id == batch.id).first()
+    assert item is not None
+    service.create_inventory_records(db_session, batch=batch, item_ids=[item.id], include_locked=True)
+    listing = db_session.get(Listing, item.inventory_item_id)
+    assert listing is not None
+    listing.status = ListingStatus.archived
+    listing.needs_review = False
+    listing.custom_labels = list(dict.fromkeys([*(listing.custom_labels or []), "archived_vine"]))
+    listing.title = "Owner archived product; preserve this record"
+    db_session.flush()
+    before_labels = list(listing.custom_labels)
+
+    result = service.create_listing_drafts(
+        db_session,
+        batch=batch,
+        item_ids=[item.id],
+        fetch_media_first=False,
+        allow_drafts_without_media=True,
+    )
+
+    db_session.refresh(listing)
+    assert result["created"] == 0
+    assert result["updated"] == 0
+    assert result["skipped"] == 1
+    assert listing.status == ListingStatus.archived
+    assert listing.needs_review is False
+    assert listing.custom_labels == before_labels
+    assert listing.title == "Owner archived product; preserve this record"
 
 
 def test_upload_vine_report_triggers_auto_build_new_only(db_session, monkeypatch):

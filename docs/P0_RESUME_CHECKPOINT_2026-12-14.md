@@ -2,6 +2,8 @@
 
 Updated: 2026-12-14 UTC
 
+> **Current continuation note (2026-12-15):** Owner confirmed all Vine items classified Archived were intentionally removed from sale. Preserve all 662; do not reactivate, review, or publish them. Canonical source has an uncommitted fix that changes the 527 stale Processing labels to 411 Ready for Approval, 137 Needs Attention, and 0 Processing when evaluated against the production DB through the real Listings route under read-only PostgreSQL. See the latest continuation section in `P0_VINE_REVENUE_REMEDIATION_LEDGER.md` for root causes, approval guard, corrected image audit, and eBay evidence. Focused tests passed; full regression/release gates remain in progress. Production remains on `6b8a1dac6c95` until verified activation.
+
 ## Resume here
 
 Repository: `/opt/apps/posterpro/canonical`, branch `main`, starting commit `8de91ef64cad66dcada3cbd1331f8e134bb1e05a`.

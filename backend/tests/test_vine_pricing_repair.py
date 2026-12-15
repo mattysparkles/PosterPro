@@ -77,7 +77,7 @@ def test_repair_preserves_operator_owned_price_provenance(db_session):
     assert listing.marketplace_data["pricing_analysis"]["provenance"] == "operator_override"
 
 
-def test_vine_missing_price_stays_attention_and_is_not_a_publish_price(db_session):
+def test_vine_missing_price_remains_human_reviewable_but_not_a_publish_price(db_session):
     from app.services.canonical_readiness import canonical_listing_readiness, resolve_authoritative_listing_price
 
     user = User(email="vine-missing-price-review@example.com", role="owner", is_admin=True)
@@ -97,7 +97,7 @@ def test_vine_missing_price_stays_attention_and_is_not_a_publish_price(db_sessio
     )
     db_session.add(listing); db_session.commit()
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["queue"] == "NEEDS_REVIEW"
     assert result["price_setup_required"] is True
     assert result["price_required_for_publication"] is True
     assert resolve_authoritative_listing_price(listing) is None

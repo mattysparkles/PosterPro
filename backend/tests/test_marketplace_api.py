@@ -1279,7 +1279,7 @@ async def test_listing_source_and_queue_filters_compose(async_client):
     vine_attention = vine_attention_resp.json()
     assert vine_review_id in {row["id"] for row in vine_attention["items"]}
     attention_row = next(row for row in vine_attention["items"] if row["id"] == vine_review_id)
-    assert attention_row["canonical_readiness"]["human_review_ready"] is True
+    assert attention_row["canonical_readiness"]["human_review_ready"] is False
     assert attention_row["canonical_readiness"]["publication_ready"] is False
 
     vine_published_resp = await async_client.get("/listings?queue=published&source_type=amazon_vine&page_size=50")
@@ -1875,6 +1875,8 @@ async def test_listing_approve_keeps_blocked_items_in_draft(async_client, monkey
     assert payload["approval_publishable"] is False
     assert payload["listing"]["status"] == "draft"
     assert payload["listing"]["needs_review"] is False
+    assert payload["listing"]["source_metadata"]["human_review_approved_at"]
+    assert not payload["listing"]["source_metadata"].get("operator_approved_at")
     assert payload["results"] == []
 
 

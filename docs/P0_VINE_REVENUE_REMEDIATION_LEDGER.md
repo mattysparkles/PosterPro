@@ -119,3 +119,52 @@ The 538 Vine rows carrying legacy `needs_review=true` flags were reconciled agai
 - Facebook seller-form taxonomy still requires a fresh paired browser authorization; the earlier 30 observed nodes do not prove any verified leaves. Mercari must stay in its operator-controlled supported form workflow; spreadsheet reference categories are not treated as live marketplace IDs.
 - No authorized real Timeline item was published. Google Photos to confirmed marketplace URL remains dependent on an operator-approved item and provider session.
 - The deployed application release is production verified for health, route, worker set, release identity, and real media serving. Queue classification is production-data verified, but authenticated UI card rendering and live marketplace publication acceptance remain unverified for the reasons above.
+
+### Verification continuation — 2026-12-15
+
+- Full backend regression suite: **1,217 passed, 3 skipped** (`backend/tests`, 497 seconds; warnings are from existing test/dependency output).
+- Frontend suite: **67 passed** (`frontend/npm test`).
+- Browser extension suite: **214 passed** (`node --test tests/*.test.js`).
+- Automation bridge suite: **22 passed** (`bridge/tests`).
+- `git diff --check` passed. Ignored runtime data, local database, and storage paths were preserved; no reset, clean, stash, or data deletion was performed.
+- Production verification remains read-only: active Vine route counts remain 411 Ready for Approval, 137 Needs Attention, and 0 Processing; the 711 sold/archived/closed exclusions were not acted upon. Authenticated browser card rendering is still not verified because no production operator session is available in this execution context.
+- Source changes are not yet committed or deployed. Release build/promotion/activation remain pending clean commit, push, hosted CI, release candidate checks, and disk/rollback preflight.
+- No eBay, Facebook, Mercari, or Timeline publication was attempted. Real eBay publication remains blocked on current provider reconciliation and a new explicit item-level operator approval. Marketplace outcome counts remain zero for this continuation.
+
+## Owner clarification and processing recovery continuation — 2026-12-15
+
+### Archive protection
+
+- The owner explicitly confirmed that Vine records classified Archived were intentionally removed from sale (personal use, reserved, given away, or sold elsewhere). Preserve the 662 archived-classifier records and their historical data. Do not investigate them for reactivation, include them in review, or publish them.
+- Added a reimport guard in `backend/app/services/vine_import_service.py`: an exact match to an owner-archived Vine listing remains linked for audit but is skipped by draft generation. Regression test: `test_reimported_archived_vine_listing_is_never_reactivated`.
+
+### 527 stale Processing records
+
+- Read-only production evidence found no active lease, future retry, or active preflight job for any of the 527 records.
+- Root-cause grouping: 472 were stale image/preflight requirement markers with no worker/retry; 51 were stale or blocked marketplace-preflight state with no job; 4 were orphaned `queued`/`preflight` labels with no durable job. The old classifier's preflight shortcut and persisted blocker markers incorrectly treated these as Processing.
+- Source fix requires recent durable preflight-job timestamps, a live lease, or scheduled retry before reporting Processing. Historical stage/error text and bare queued flags no longer qualify. Completed products with title, complete canonical identity/copy, and an associated non-rejected local photo can reach human review while marketplace blockers remain intact.
+- Production DB was queried using the canonical route code over a connection with PostgreSQL `default_transaction_read_only=on`, identity `posterpro` / `postgres`. Result for active Vine inventory: **411 review, 137 needs attention, 0 processing**. An actual in-process GET `/listings?source_type=amazon_vine&queue=review` returned HTTP 200 and 411 total; `needs_attention` returned 137; `processing` returned 0. This is production-data/backend-route verification, not an authenticated browser session.
+- The original 662 archived records were not included in this continuation's transition work; no inventory, prices, images, or marketplace state were modified.
+
+### Review approval vs. publication authorization
+
+- A blocked human approval attempt now records `human_review_approved_at/by_user_id` independently. Only a currently publishable destination receives `operator_approved_at/by_user_id`, which remains the publication authorization consumed by the existing publish flow. No publish job is created by review approval alone.
+- A prior explicit publication approval/status is not cleared or demoted by a later blocked check. A human-reviewed blocked Vine record is no longer surfaced as awaiting first review and remains available through the actionable attention/draft route.
+- Regression tests for review readiness, stale-job classification, approval blocked by destination requirements, and archived reimport passed (focused run: 6 passed).
+
+### Image audit correction
+
+- The prior checkpoint's “2 exact import-linked assets reusable” leads did not survive content validation. Fresh read-only investigation found no import-linked media IDs for the 20 total listings without associations. Five name/ASIN-correlated local assets were inspected and are Amazon Prime logo placeholders, not product photographs; they must not be attached. No media was attached or downloaded.
+- Applying the owner's active-inventory boundary first: 731/1,442 Vine listings are active, unsold, and non-archived; 711 are excluded by archived/sold/closed status or archive labels. **Five active listings lack any image reference; none has a verified reusable image, so all five require authorized sourcing or operator-provided photos.** The other 15 of the prior 20 missing-image records are in the excluded inventory and were not queued or repaired.
+- Among active listings, 42 image-bearing records have no persisted primary marker (the other 684 do). This is metadata evidence only; file presence does not prove the image depicts the exact model. No blanket image reapproval was performed.
+
+### eBay evidence (read-only)
+
+- Production operator user 2 has 72,549 persisted eBay publish attempts and 1,369 jobs with an eBay target. Recent attempt errors include `MARKETPLACE_ERROR` (55/100), `EBAY_SHIPPING_DATA_INVALID` (22), `EBAY_OAUTH_EXPIRED` (8), `EBAY_INVALID_CATEGORY` (8), and `EBAY_ITEM_SPECIFIC_MISSING` (6). Historical attempt records are from October; no retry was triggered.
+- Current eBay-target job statuses: 981 failed, 237 completed, 81 canceled, 39 queued, 16 blocked, 9 submitted-pending-review, 5 partial, and 1 awaiting-operator-review. Newer blocked jobs state that eBay requires an approved seller photo or authorized catalog/manufacturer image. No provider mutation, offer creation, or publication was attempted during this continuation.
+- The legacy eBay `25707` remote-inventory SKU issue and `25713` offer reconciliation remain historical blockers requiring current provider readback. Old jobs with uncertain outcomes remain untouched. Real eBay publication still requires an item-specific approval and a clean provider reconciliation/readback.
+
+### Current source/release state
+
+- Canonical source contains pending changes in readiness classification, blocked-review authorization, archived Vine reimport protection, and regression tests. Focused checks passed; the full backend gate and immutable release process are pending. Production remains on `posterpro-20261215T065454Z-6b8a1dac6c95` / `6b8a1dac6c95f931e84130dfa04982ab8475c24c` until those gates complete.
+- No newest Vine spreadsheet was supplied. Facebook still needs a fresh operator browser authorization to collect seller-form leaves; Mercari still needs live form confirmation; no real Timeline or marketplace publication occurred.

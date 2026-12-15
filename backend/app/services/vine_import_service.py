@@ -941,6 +941,13 @@ class VineImportService:
             if listing is None:
                 skipped += 1
                 continue
+            # An exact duplicate can resolve to an owner-archived Vine item.
+            # Keep the import row linked for audit, but never run draft
+            # generation on that listing: reimport must not restore inventory
+            # the owner intentionally removed from sale.
+            if self._is_archived_vine_listing(listing):
+                skipped += 1
+                continue
             prior_field_ownership = dict(listing.source_metadata or {})
             prior_pricing = ((listing.marketplace_data or {}).get("pricing_analysis") or {}) if isinstance(listing.marketplace_data, dict) else {}
             operator_price_owned = (
@@ -1991,19 +1998,27 @@ class VineImportService:
                     listing.processing_error_stage = "preflight"
                 else:
                     canonical = canonical_listing_readiness(listing)
-                    if canonical.get("canonical_product_complete") and canonical.get("review_required"):
+                    if canonical.get("canonical_product_complete") and canonical.get("human_review_ready"):
                         listing.processing_state = "complete"
                         listing.needs_review = True
                         listing.processing_blocking_reason = None
                         listing.processing_error_stage = None
-                    elif canonical.get("canonical_product_complete") and canonical.get("destination_preflight_pending"):
+                    elif retryable_image_wait:
+                        # Keep source-transient image misses retryable, but make
+                        # the retry explicit and bounded. Once its timestamp
+                        # expires without worker progress, readiness routes the
+                        # row to Needs Attention instead of Processing forever.
                         listing.processing_state = "retry"
-                        listing.processing_stage = "quality_validation"
+                        listing.processing_stage = "image_enrichment"
+                        listing.processing_next_retry_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)
                         listing.needs_review = False
-                        listing.processing_blocking_reason = "Marketplace preflight needs a current check before this listing can enter Ready for Approval."
-                        listing.processing_error_stage = "preflight"
+                        listing.processing_blocking_reason = str(
+                            next((reason for reason in (canonical.get("blocking_reasons") or []) if "image" in str(reason).lower()), None)
+                            or "Image enrichment is waiting for a retryable source-media result."
+                        )
+                        listing.processing_error_stage = "image_enrichment"
                     else:
-                        listing.processing_state = "retry"
+                        listing.processing_state = "needs_attention"
                         listing.needs_review = False
                         blocking_reasons = canonical.get("blocking_reasons") or []
                         if retryable_image_wait or any("image" in str(value).lower() for value in blocking_reasons):
