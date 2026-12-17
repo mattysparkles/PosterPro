@@ -3,7 +3,7 @@ import Select from '../../ui/select';
 const OPTIONS = [
   ['updated', 'Date updated'],
   ['created', 'Date created'],
-  ['item_number', 'Item #'],
+  ['item_number', 'Item ID'],
   ['price', 'Price'],
   ['title', 'Title'],
   ['source', 'Source'],

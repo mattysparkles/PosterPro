@@ -14,6 +14,7 @@ import ErrorState from '../../components/ui/error-state';
 import LoadingSkeleton from '../../components/ui/loading-skeleton';
 import PageHeader from '../../components/ui/page-header';
 import StatusPill from '../../components/ui/status-pill';
+import VineImportHistoryTable from '../../components/vine/VineImportHistoryTable';
 import { useAuth } from '../../contexts/AuthContext';
 import useDashboardData from '../../hooks/useDashboardData';
 import { vineRecoveryCandidateIdentity } from '../../lib/vineImageRecoveryPresentation';
@@ -94,6 +95,9 @@ export default function VineImportPage() {
   const [lastDraftListingIds, setLastDraftListingIds] = useState([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
+  const [loadingBatchId, setLoadingBatchId] = useState(null);
+  const [batchDetailError, setBatchDetailError] = useState('');
+  const [failedBatchId, setFailedBatchId] = useState(null);
   const [enforceSixMonthLock, setEnforceSixMonthLock] = useState(true);
   const [draftProgress, setDraftProgress] = useState(null);
   const [workflowStage, setWorkflowStage] = useState('');
@@ -193,6 +197,23 @@ export default function VineImportPage() {
       setLoadError(error.message || 'Failed to load Vine import history.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const openImportBatch = async (row) => {
+    if (!row?.id || loadingBatchId) return;
+    setLoadingBatchId(Number(row.id));
+    setBatchDetailError('');
+    setFailedBatchId(null);
+    try {
+      const details = await fetchVineBatch(row.id);
+      setActiveBatch(details);
+      setSelectedIds([]);
+    } catch (error) {
+      setFailedBatchId(Number(row.id));
+      setBatchDetailError(error.message || `Could not load Vine import #${row.id}.`);
+    } finally {
+      setLoadingBatchId(null);
     }
   };
 
@@ -538,41 +559,20 @@ export default function VineImportPage() {
       </PageBand>
 
       <CollapsiblePanel title="Import History" description="Recent private Vine imports for this account." defaultOpen={false} badge={`${batches.length} batches`}>
+        {batchDetailError ? (
+          <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+            <span>Could not open the selected Vine import: {batchDetailError}</span>
+            <Button size="sm" variant="outline" disabled={!failedBatchId || !!loadingBatchId} onClick={() => openImportBatch({ id: failedBatchId })}>Retry batch #{failedBatchId}</Button>
+          </div>
+        ) : null}
         <div className="mb-3 flex justify-end">
           <Button size="sm" variant="outline" disabled={loading} onClick={() => loadBatches(activeBatch?.id || null)}>Refresh import history</Button>
         </div>
-        <DataTable
-          columns={[
-            { key: 'filename', label: 'Filename' },
-            { key: 'uploaded', label: 'Uploaded', render: (row) => formatDate(row.created_at) },
-            { key: 'parsed', label: 'Parsed rows', render: (row) => row.parsed_count },
-            { key: 'eligible', label: 'Eligible', render: (row) => row.eligible_count },
-            { key: 'locked', label: 'Locked', render: (row) => row.locked_count },
-            { key: 'cancelled', label: 'Cancelled', render: (row) => row.cancelled_count },
-            { key: 'drafts', label: 'Drafts created', render: (row) => row.drafts_created_count || 0 },
-            {
-              key: 'draft_build',
-              label: 'Draft build',
-              render: (row) => {
-                const state = String(row.stats_json?.auto_build_status || 'not_started').replaceAll('_', ' ');
-                const error = row.stats_json?.auto_build_error;
-                const tone = state === 'complete' ? 'success' : state === 'failed' ? 'error' : ['queued', 'processing'].includes(state) ? 'info' : 'default';
-                return <div><StatusPill status={tone} label={state} />{error ? <p className="mt-1 max-w-[220px] text-xs text-red-700">{error}</p> : null}</div>;
-              },
-            },
-            { key: 'status', label: 'Status', render: (row) => <StatusPill status={row.status} label={row.status} /> },
-            {
-              key: 'open',
-              label: 'Open',
-              render: (row) => (
-                <Button variant="outline" size="sm" onClick={async () => setActiveBatch(await fetchVineBatch(row.id))}>
-                  View
-                </Button>
-              ),
-            },
-          ]}
-          rows={batches}
-          rowKey={(row) => row.id}
+        <VineImportHistoryTable
+          batches={batches}
+          activeBatchId={activeBatch?.id}
+          loadingBatchId={loadingBatchId}
+          onSelect={openImportBatch}
           emptyState={<EmptyState title="No imports yet" description="Upload your first Vine report to begin the preflight review." className="border-0 p-0 py-6" />}
         />
       </CollapsiblePanel>
