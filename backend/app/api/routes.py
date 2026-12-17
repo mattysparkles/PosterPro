@@ -2394,6 +2394,10 @@ def get_listings(
     sort_map = {
         "updated": Listing.updated_at,
         "created": Listing.created_at,
+        # The operator-facing Item # is the numeric PosterPro listing ID.
+        # Keep sorting in SQL so it remains correct across result pages and
+        # classifier-filtered queues.
+        "item_number": Listing.id,
         "price": Listing.listing_price,
         "source": Listing.source_type,
         "status": Listing.status,

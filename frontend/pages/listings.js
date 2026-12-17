@@ -22,6 +22,7 @@ import ListingsCollapsibleSection from '../components/listings/workspace/Listing
 import ListingsTitleCell from '../components/listings/table/ListingsTitleCell';
 import ListingsBulkActionBar from '../components/listings/workspace/ListingsBulkActionBar';
 import ListingsGridCard from '../components/listings/workspace/ListingsGridCard';
+import ListingsSortSelect from '../components/listings/workspace/ListingsSortSelect';
 import ListingsOverviewBand from '../components/listings/workspace/ListingsOverviewBand';
 import ListingsThumbnail from '../components/listings/workspace/ListingsThumbnail';
 import ListingsWorkspaceEmptyState from '../components/listings/workspace/ListingsWorkspaceEmptyState';
@@ -2415,9 +2416,7 @@ export default function ListingsPage() {
               <Select title="Choose which inventory source to show" aria-label="Listings source" value={sourceFilter} onChange={(event) => { setSourceFilter(event.target.value); setCatalogPage(1); }} className="h-9 w-auto rounded-xl border-amber-300 bg-amber-50 font-semibold text-amber-900">
                 {sourceOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
               </Select>
-              <Select title="Choose the field used to sort listings" aria-label="Listings sort" value={sortBy} onChange={(event) => { setSortBy(event.target.value); setCatalogPage(1); }} className="h-9 w-auto rounded-xl">
-                <option value="updated">Sort: Date updated</option><option value="created">Sort: Date created</option><option value="price">Sort: Price</option><option value="title">Sort: Title</option><option value="source">Sort: Source</option><option value="status">Sort: Status</option>
-              </Select>
+              <ListingsSortSelect sortBy={sortBy} sortDir={sortDir} onChange={(nextSortBy, nextSortDir) => { setSortBy(nextSortBy); setSortDir(nextSortDir); setCatalogPage(1); }} className="h-9 w-auto rounded-xl" />
               <Button size="sm" variant="ghost" onClick={() => { setSortDir(sortDir === 'asc' ? 'desc' : 'asc'); setCatalogPage(1); }}>{sortDir === 'asc' ? '↑' : '↓'}</Button>
               <div className="pp-catalog-filter-tabs" aria-label="Listing status filters">
                 {LISTING_TABS.filter((tab) => tab.value !== 'all').map((tab) => {
@@ -2862,9 +2861,7 @@ export default function ListingsPage() {
             </label>
             <label className="flex items-center gap-2 rounded-[10px] border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700">
               <span>Sort</span>
-              <Select aria-label="Listings sort" value={sortBy} onChange={(event) => setSortBy(event.target.value)} className="h-8 w-auto py-1 text-xs">
-                <option value="updated">Date updated</option><option value="created">Date created</option><option value="price">Price</option><option value="title">Title</option><option value="source">Source</option><option value="status">Status</option>
-              </Select>
+              <ListingsSortSelect sortBy={sortBy} sortDir={sortDir} onChange={(nextSortBy, nextSortDir) => { setSortBy(nextSortBy); setSortDir(nextSortDir); setCatalogPage(1); }} className="h-8 w-auto py-1 text-xs" prefix="" />
             </label>
             <Button href="/listings/new" variant="outline">
               New item

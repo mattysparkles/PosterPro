@@ -55,6 +55,90 @@ async def test_listing_aggregate_is_filter_and_page_invariant(async_client):
 
 
 @pytest.mark.anyio
+async def test_listings_item_number_sort_is_numeric_and_stable_across_pages(async_client):
+    register = await async_client.post(
+        "/auth/register",
+        json={"full_name": "Item Number Owner", "email": f"item-number-{uuid4()}@example.com", "password": "supersecret123"},
+    )
+    assert register.status_code == 201
+    user_id = register.json()["user"]["id"]
+    db = database_module.SessionLocal()
+    records = [
+        _listing(
+            user_id,
+            title=f"Ryobi 29 inch replacement sprayer wand model 30862804{index}",
+            status=ListingStatus.PROCESSED,
+            needs_review=True,
+            processing_state="needs_attention",
+            processing_stage="completed",
+            description=(
+                f"A replacement sprayer wand for compatible Ryobi pressure washers. "
+                f"This 29 inch wand is identified by model 30862804{index}. "
+                "The listing is for one wand; compare the model and connection details before purchase."
+            ),
+            canonical_description=(
+                f"A replacement sprayer wand for compatible Ryobi pressure washers. "
+                f"This 29 inch wand is identified by model 30862804{index}. "
+                "The listing is for one wand; compare the model and connection details before purchase."
+            ),
+            condition="New",
+            condition_data={"condition": "New"},
+            category_id="123",
+            category_suggestion="Test > Products",
+            item_specifics={"Brand": "Ryobi", "Model": f"30862804{index}", "Length": "29 in"},
+            image_urls=[f"/media/test-vine-model-{index}.jpg"],
+            listing_images=[{
+                "storage_path": f"/media/test-vine-model-{index}.jpg",
+                "source_platform": "amazon",
+                "operator_state": "approved",
+                "role": "primary",
+            }],
+            source_metadata={
+                "asin": f"B0WANDTEST{index}",
+                "amazon_product_facts": {"brand": "Ryobi", "model": f"30862804{index}", "length": "29 in"},
+                "category_validation": {"status": "valid_local", "category_id": "123", "full_path": "Test > Products"},
+            },
+            marketplace_data={"targets": ["ebay"]},
+        )
+        for index in range(5)
+    ]
+    readiness_rows = [canonical_listing_readiness(record) for record in records]
+    assert [row["queue"] for row in readiness_rows] == ["NEEDS_REVIEW"] * len(records), readiness_rows
+    db.add_all(records)
+    db.commit()
+    expected_ids = [record.id for record in records]
+    db.close()
+
+    base = {"source_type": "amazon_vine", "queue": "all", "page_size": 2, "sort_by": "item_number"}
+    desc_pages = [
+        (await async_client.get("/listings", params={**base, "sort_dir": "desc", "page": page})).json()
+        for page in (1, 2, 3)
+    ]
+    asc_pages = [
+        (await async_client.get("/listings", params={**base, "sort_dir": "asc", "page": page})).json()
+        for page in (1, 2, 3)
+    ]
+
+    assert [row["id"] for result in desc_pages for row in result["items"]] == sorted(expected_ids, reverse=True)
+    assert [row["id"] for result in asc_pages for row in result["items"]] == sorted(expected_ids)
+    assert all(result["total"] == 5 for result in desc_pages + asc_pages)
+
+    review_pages = [
+        (await async_client.get("/listings", params={
+            "source_type": "amazon_vine",
+            "queue": "review",
+            "sort_by": "item_number",
+            "sort_dir": "desc",
+            "page": page,
+            "page_size": 2,
+        })).json()
+        for page in (1, 2, 3)
+    ]
+    assert [row["id"] for result in review_pages for row in result["items"]] == sorted(expected_ids, reverse=True)
+    assert all(result["total"] == 5 for result in review_pages)
+
+
+@pytest.mark.anyio
 async def test_listing_aggregate_sold_prefers_confirmed_sale_price(async_client):
     register = await async_client.post(
         "/auth/register",
