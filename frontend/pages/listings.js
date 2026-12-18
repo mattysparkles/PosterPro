@@ -37,6 +37,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useMarketplacePublish } from '../hooks/useMarketplacePublish';
 import useDashboardData from '../hooks/useDashboardData';
 import { formatPublishFailureMessage } from '../lib/publish-status';
+import { getServerListingQueue } from '../lib/listing-queue';
 import {
   applyListingTemplate,
   applyPricingRecommendation,
@@ -253,16 +254,11 @@ function getListingThumbnail(listing) {
 }
 
 function getListingBucket(listing) {
-  // Prefer the server's canonical readiness result when present.  The queue
-  // endpoint and listing detail used to derive separate buckets, which could
-  // make the same row appear in Needs Attention in one view and Ready for Approval
-  // in another.  Keep the explicit queue_bucket as a compatibility fallback
-  // for older responses.
-  const readinessQueue = String(listing?.canonical_readiness?.queue || '').trim().toLowerCase();
-  const canonicalBucket = readinessQueue || String(listing?.queue_bucket || '').trim().toLowerCase();
-  if (canonicalBucket) {
-    return ({needs_attention: 'attention', needs_review: 'review', processing: 'processing', ready: 'ready'}[canonicalBucket] || canonicalBucket);
-  }
+  // The catalog queue is authoritative for this response. canonical_readiness
+  // can include publication blockers that do not disqualify a listing from
+  // human review, so reclassifying from it can hide server-returned rows.
+  const serverBucket = getServerListingQueue(listing);
+  if (serverBucket) return serverBucket;
   if (isSoldListing(listing)) return 'sold';
   if (isArchivedListing(listing)) return 'archived';
   if (listing.ebay_publish_status === 'POSTED' || listing.ebay_listing_id) return 'published';
