@@ -305,6 +305,8 @@ def test_completed_ebay_preflight_clears_stale_missing_price_with_saved_positive
     _user, listing = _seed_user_and_listing(db_session, title="Vine LED Night Light")
     listing.source_type = "amazon_vine"
     listing.listing_price = 9.99
+    listing.source_metadata = {"recovery":{"operator_locked_fields":["listing_price"]}}
+    listing.marketplace_data = {"pricing_analysis":{"provenance":"operator_override"}}
     listing.processing_blocking_reason = "Price missing"
     result = {
         "marketplace": "ebay", "status": "ready", "warnings": [],
@@ -575,6 +577,7 @@ def test_exact_new_vine_catalog_image_is_ebay_eligible_without_forging_rights_or
         "publishability_status": "publishable", "staleness_status": "fresh",
         "required_attributes": [],
     }}}
+    listing.source_metadata = {"asin":"B012345678", "recovery":{"operator_locked_fields":["listing_price"]}}
 
     # The listing-level approval authorizes the selected eBay submission. The
     # media remains catalog/reference imagery with its rights state unchanged.
@@ -631,6 +634,7 @@ def test_needs_review_implies_publishability_for_same_eBay_evaluator(db_session,
     listing.needs_review = True
     listing.processing_state = "complete"
     listing.source_metadata = {"category_validation": {"status": "valid_local", "leaf": True, "tree_id": "0", "tree_version": "134", "category_id": "30090", "full_path": listing.category_suggestion}}
+    listing.source_metadata["recovery"] = {"operator_locked_fields":["listing_price"]}
     db_session.add(listing)
     db_session.commit()
 
@@ -1307,7 +1311,7 @@ def test_preflight_blocks_legacy_timeline_price_without_pricing_provenance(db_se
     assert "PRICING_EVIDENCE_MISSING" in {item["code"] for item in blockers}
 
 
-def test_preflight_accepts_any_positive_vine_ask_without_price_provenance_but_requires_positive_price(db_session):
+def test_preflight_requires_explicit_or_operator_vine_ask_and_rejects_etv_reference(db_session):
     _, listing = _seed_user_and_listing(db_session, title="Vine imported listing price")
     listing.source_type = "amazon_vine"
     listing.listing_price = 18.99
@@ -1321,7 +1325,8 @@ def test_preflight_accepts_any_positive_vine_ask_without_price_provenance_but_re
     listing.source_metadata = {"estimated_tax_value":18.99}
     listing.marketplace_data = {"pricing_analysis":{"provenance":"vine_etv_fallback","price_source":"vine_estimated_tax_value_fallback","recommendation_eligible":False}}
     blockers = service._base_blockers(listing,"ebay",listing.marketplace_data["pricing_analysis"],args)
-    assert "PRICING_EVIDENCE_MISSING" not in {item["code"] for item in blockers}
+    assert "PRICING_EVIDENCE_MISSING" in {item["code"] for item in blockers}
+    assert "PRICE_MISSING" in {item["code"] for item in blockers}
 
     listing.listing_price = None
     listing.suggested_price = 18.99

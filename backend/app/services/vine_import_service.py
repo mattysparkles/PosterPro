@@ -1100,7 +1100,9 @@ class VineImportService:
                 existing_listing_price is not None
                 and (item.estimated_tax_value is None or round(existing_listing_price, 2) != round(float(item.estimated_tax_value or 0), 2))
             )
-            has_fresh_price = _verified_vine_current_offer(item, amazon_facts) is not None or _vine_imported_listing_price(item) is not None
+            # A current Amazon offer is a reference retail value, not a resale
+            # ask. Only an explicit listing-price column is a source ask here.
+            has_fresh_price = _vine_imported_listing_price(item) is not None
             if not operator_price_owned and durable_non_etv_price and not has_fresh_price and existing_provenance not in {"vine_etv_fallback", "vine_estimated_tax_value_fallback"}:
                 # Preserve a prior selected ask when the current Amazon page
                 # is unavailable. ETV is tax metadata and cannot replace it.
@@ -2490,26 +2492,19 @@ class VineImportService:
         current_pricing = ((listing.marketplace_data or {}).get("pricing_analysis") or {}) if isinstance(listing.marketplace_data, dict) else {}
         pricing_source = str(current_pricing.get("provenance") or "").lower()
         operator_price = is_human_owned_field(source, "listing_price") or pricing_source in {"manual", "operator", "operator_override"}
-        verified_amazon_price = _verified_vine_current_offer(item, facts)
         existing_listing_price = _positive_price(listing.listing_price)
         etv_price = _positive_price(item.estimated_tax_value)
         if operator_price and existing_listing_price is not None:
             price = existing_listing_price
             selected_price_source = current_pricing.get("price_source") or "operator_override"
             selected_price_provenance = pricing_source or "operator_override"
-        elif verified_amazon_price is not None:
-            price = verified_amazon_price
-            selected_price_source = "amazon_current_price"
-            selected_price_provenance = "asin_matched_amazon_offer"
         elif (imported_price := _vine_imported_listing_price(item)) is not None:
             price = imported_price["amount"]
             selected_price_source = imported_price["source_field"]
             selected_price_provenance = "vine_import_listing_price"
         elif existing_listing_price is not None and (etv_price is None or round(existing_listing_price, 2) != round(etv_price, 2)):
-            # A transient/blocked Amazon fetch must not replace an already
-            # selected non-ETV draft price with the stale Vine tax estimate.
-            # Preserve it as durable but unverified until an ASIN-bound offer
-            # is available; never label it as a current Amazon offer.
+            # Preserve an existing non-ETV amount conservatively; it remains
+            # unverified unless source evidence or an operator decision proves it.
             price = existing_listing_price
             selected_price_source = "durable_prior_listing_price"
             selected_price_provenance = "durable_prior_listing_price_unverified"
@@ -2545,18 +2540,27 @@ class VineImportService:
                 by_marketplace[marketplace] = {**cached, "stale": True, "stale_reason": "vine_content_reconciled_requires_fresh_destination_preflight"}
         if by_marketplace:
             market["marketplace_preflight"] = {**preflight_state, "by_marketplace": by_marketplace}
-        if price is not None:
-            old_pricing = market.get("pricing_analysis") if isinstance(market.get("pricing_analysis"), dict) else {}
-            persisted_price = _positive_price(listing.listing_price) if operator_price else price
+        old_pricing = market.get("pricing_analysis") if isinstance(market.get("pricing_analysis"), dict) else {}
+        current_offer_reference = _verified_vine_current_offer(item, facts)
+        if operator_price:
             market["pricing_analysis"] = {
                 **old_pricing,
-                "listing_price": persisted_price,
-                "reference_market_price": verified_amazon_price,
-                "amazon_current_price": verified_amazon_price,
-                "price_source": old_pricing.get("price_source") if operator_price else selected_price_source,
-                "provenance": old_pricing.get("provenance") if operator_price else selected_price_provenance,
+                "listing_price": _positive_price(listing.listing_price),
+                "reference_market_price": current_offer_reference,
+                "amazon_current_price": current_offer_reference,
+                "reference_source_url": item.amazon_source_page_url or item.manual_amazon_url,
+            }
+        else:
+            market["pricing_analysis"] = {
+                **old_pricing,
+                "listing_price": price,
+                "reference_market_price": current_offer_reference,
+                "amazon_current_price": current_offer_reference,
+                "price_source": selected_price_source,
+                "provenance": selected_price_provenance,
                 "price_evidence_version": facts.get("price_source") or "unverified_legacy_price_not_used",
                 "reference_source_url": item.amazon_source_page_url or item.manual_amazon_url,
+                "needs_price_research": price is None,
             }
         listing.marketplace_data = market
         _promote_vine_listing_to_review(listing)
@@ -3821,15 +3825,16 @@ class VineImportService:
         etv = _positive_price(item.estimated_tax_value)
         imported_price = _vine_imported_listing_price(item)
         imported_etv = _vine_imported_etv(item)
-        # ETV is a tax-reporting reference, not a selling price. Leave the
-        # price blank when no verified offer or explicit listing price exists.
-        listing_price = current_price if current_price is not None else imported_price["amount"] if imported_price else None
+        # ETV and the current Amazon retail offer are reference values, not
+        # resale asks. Leave the listing price blank unless the Vine source
+        # explicitly carries a listing-price field.
+        listing_price = imported_price["amount"] if imported_price else None
         return {
             "listing_price": listing_price,
             "quick_sale_price": None,
             "reference_market_price": current_price,
-            "price_source": "amazon_current_price" if current_price is not None else imported_price["source_field"] if imported_price else "needs_price_research",
-            "provenance": "asin_matched_amazon_offer" if current_price is not None else "vine_import_listing_price" if imported_price else "unknown",
+            "price_source": imported_price["source_field"] if imported_price else "needs_price_research",
+            "provenance": "vine_import_listing_price" if imported_price else "unknown",
             "amazon_current_price": current_price,
             "vine_imported_listing_price": imported_price,
             "vine_imported_etv": imported_etv,

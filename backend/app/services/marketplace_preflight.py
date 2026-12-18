@@ -779,16 +779,14 @@ class MarketplacePreflightService:
         trusted_research = pricing.get("recommendation_eligible") is True or pricing_provenance in {
             "sold_comps", "active_comps", "source_msrp", "source_retail", "market_comps",
         }
-        # Vine uses the operator's explicit source-wide policy: every existing
-        # listing amount is acceptable for review, independent of provenance.
-        # This only removes the evidence blocker; the positive-price check
-        # below and explicit approval still gate a live submission.
-        authorized_vine_price = source_type == "amazon_vine" and _positive_listing_amount(listing_price)
-        if source_type != "amazon_vine" and (
-            ((pricing.get("recommendation_eligible") is False or (research_gated_source and not trusted_research))
-             and not authorized_vine_price)
-            and not operator_price_evidence
-        ):
+        # Vine ETV/Amazon retail and legacy machine values remain references;
+        # only explicit imported asking-price fields or operator choices pass.
+        authorized_vine_price = source_type == "amazon_vine" and has_authorized_vine_import_listing_price(listing)
+        unsupported_vine_ask = source_type == "amazon_vine" and _positive_listing_amount(listing_price) and not authorized_vine_price
+        unsupported_non_vine_price = source_type != "amazon_vine" and (
+            pricing.get("recommendation_eligible") is False or (research_gated_source and not trusted_research)
+        ) and not operator_price_evidence
+        if unsupported_vine_ask or unsupported_non_vine_price:
             blockers.append(_issue(
                 "PRICING_EVIDENCE_MISSING",
                 "The stored amount is an unsupported estimate, not an authorized listing price.",
@@ -796,7 +794,7 @@ class MarketplacePreflightService:
                 fix_hint="Complete comparable/source-price research or enter and document an operator-approved price.",
             ))
         has_price_for_publication = (
-            _positive_listing_amount(listing_price)
+            resolve_authoritative_listing_price(listing) is not None
             if source_type == "amazon_vine"
             else any(_positive_listing_amount(value) for value in (listing_price, suggested_price, pricing.get("current_price"), pricing.get("recommended_price")))
         )

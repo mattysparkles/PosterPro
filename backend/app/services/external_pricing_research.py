@@ -19,6 +19,10 @@ async def refresh_listing_external_pricing(db: Session, listing: Listing) -> dic
     research = await search_ebay_active_comparables(listing)
     analysis = PricingIntelligenceService().recommend_price(
         db, int(listing.id), external_comparables=research.get("comparables") or [],
+        # Legacy Vine amounts may be ETV or Amazon retail values. They remain
+        # evidence references and must not influence a resale recommendation
+        # unless the Vine importer or operator proved them as an asking price.
+        ignore_unproven_listing_price=str(getattr(listing.source_type, "value", listing.source_type) or "").lower() == "amazon_vine",
     )
     listing = db.get(Listing, listing.id) or listing
     marketplace_data = dict(listing.marketplace_data or {})

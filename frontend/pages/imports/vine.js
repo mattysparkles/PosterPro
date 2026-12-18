@@ -37,6 +37,8 @@ import {
   attachVineImageRecoveryCandidate,
   rejectVineImageRecoveryCandidate,
   retryVineImageRecoveryJob,
+  fetchVinePricingRecovery,
+  runVinePricingRecovery,
   toThumbnailImageUrl,
 } from '../../lib/api';
 
@@ -108,6 +110,8 @@ export default function VineImportPage() {
   const [selectedRecoveryCandidates, setSelectedRecoveryCandidates] = useState([]);
   const [recoverySelectionHydratedKey, setRecoverySelectionHydratedKey] = useState(null);
   const [bulkRecoveryBusy, setBulkRecoveryBusy] = useState(false);
+  const [vinePricingStatus, setVinePricingStatus] = useState(null);
+  const [vinePricingBusy, setVinePricingBusy] = useState(false);
 
   const recoverySelectionStorageKey = user?.id ? `posterpro-vine-recovery-selection:${user.id}` : null;
   useEffect(() => {
@@ -178,6 +182,11 @@ export default function VineImportPage() {
     setEnforceSixMonthLock(user?.vine_enforce_six_month_lock ?? true);
   }, [user?.vine_enforce_six_month_lock]);
 
+  useEffect(() => {
+    if (!canAccess) return;
+    fetchVinePricingRecovery().then(setVinePricingStatus).catch(() => {});
+  }, [canAccess]);
+
   const loadBatches = async (batchId = null) => {
     if (!canAccess) return;
     setLoading(true);
@@ -197,6 +206,25 @@ export default function VineImportPage() {
       setLoadError(error.message || 'Failed to load Vine import history.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const loadVinePricingStatus = async () => {
+    const result = await fetchVinePricingRecovery();
+    setVinePricingStatus(result);
+    return result;
+  };
+
+  const startVinePricingRecovery = async () => {
+    setVinePricingBusy(true);
+    try {
+      await runVinePricingRecovery();
+      toast.success('Vine pricing evidence recovery queued. It will not change asking prices or approve listings.');
+      await loadVinePricingStatus();
+    } catch (error) {
+      toast.error(error.message || 'Could not queue Vine pricing recovery.');
+    } finally {
+      setVinePricingBusy(false);
     }
   };
 
@@ -453,6 +481,20 @@ export default function VineImportPage() {
         defaultOpen
         badge={activeBatch ? `Batch #${activeBatch.id}` : 'No batch'}
       >
+        <div className="mb-3 rounded-[12px] border border-[#d9e2ef] bg-[#f8fbff] px-4 py-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="text-sm font-semibold text-[#101828]">Vine pricing recovery</p>
+              <p className="mt-1 max-w-3xl text-xs leading-5 text-[#667085]">PosterPro recovers stored source evidence and performs bounded read-only eBay asking-price research. Asking prices and Vine ETV remain references; this action never changes the listing price, approves, or publishes an item.</p>
+              {vinePricingStatus?.counts ? <p className="mt-2 text-xs text-[#344054]">Active {vinePricingStatus.counts.active_vine_listings} · positive asks {vinePricingStatus.counts.positive_asking_price} · suggestions {vinePricingStatus.counts.suggested_price} · Amazon references {vinePricingStatus.counts.amazon_reference_price} · ETV records {vinePricingStatus.counts.imported_etv} · no usable price evidence {vinePricingStatus.counts.no_usable_price_evidence} · stale research {vinePricingStatus.counts.stale_research}</p> : <p className="mt-2 text-xs text-[#667085]">Pricing recovery status is loading.</p>}
+              {vinePricingStatus?.recovery_jobs ? <p className="mt-1 text-xs text-[#667085]">Jobs — queued {vinePricingStatus.recovery_jobs.AUTO_QUEUED || 0}, working {vinePricingStatus.recovery_jobs.AUTO_PROCESSING || 0}, completed {vinePricingStatus.recovery_jobs.AUTO_COMPLETED || 0}, blocked {vinePricingStatus.recovery_jobs.AUTO_BLOCKED || 0}, failed {vinePricingStatus.recovery_jobs.AUTO_FAILED || 0}</p> : null}
+            </div>
+            <div className="flex gap-2">
+              <Button type="button" variant="outline" size="sm" disabled={vinePricingBusy} onClick={() => loadVinePricingStatus().catch((error) => toast.error(error.message))}>Refresh status</Button>
+              <Button type="button" size="sm" disabled={vinePricingBusy} onClick={startVinePricingRecovery}>{vinePricingBusy ? 'Queueing…' : 'Repair Missing Vine Prices'}</Button>
+            </div>
+          </div>
+        </div>
         <div className="mb-3 rounded-[12px] border border-[#e4e7ec] bg-[#f9fafb] px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>

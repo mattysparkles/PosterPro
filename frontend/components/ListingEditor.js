@@ -1578,6 +1578,12 @@ export default function ListingEditor({
             {pricingAnalysis.external_research_error ? <p role="alert" className="mt-1 text-red-700">{pricingAnalysis.external_research_error}</p> : null}
           </div>
         ) : null}
+        {pricingAnalysis?.unverified_estimate?.amount ? (
+          <div className="mt-3 rounded-[12px] border border-amber-200 bg-amber-50 p-3 text-sm" role="note">
+            <p className="font-semibold text-amber-950">Price evidence for review · ${Number(pricingAnalysis.unverified_estimate.amount).toFixed(2)}</p>
+            <p className="mt-1 text-amber-900">Basis: {pricingAnalysis.unverified_estimate.basis || "unverified source evidence"}. This is not a supported resale recommendation or approved asking price. Review the evidence and enter/approve a selling price separately.</p>
+          </div>
+        ) : null}
       <div className="mt-3 rounded-[12px] border border-[#d0d5dd] bg-white p-3 text-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
             <div><p className="font-semibold text-[#101828]">eBay Sold Items research</p><p className="text-[#667085]">Ordinary eBay search; no Seller Hub required. The paired extension opens the search but does not access eBay page content.</p></div>

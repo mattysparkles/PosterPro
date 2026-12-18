@@ -286,11 +286,11 @@ def _pricing_provenance(pricing: dict[str, Any]) -> str:
 
 
 def has_authorized_vine_import_listing_price(listing: Any) -> bool:
-    """Whether a positive Vine price is backed by an identifiable Amazon source.
+    """Whether a positive Vine asking price is an explicit ask or operator choice.
 
-    Vine ETV is an Amazon-provided initial pricing input, not a retail offer.
-    Keep its source designation intact; accepting it here only permits human
-    review and does not assert market value or publish authorization.
+    Estimated tax value, Amazon retail offers, and machine-created legacy
+    amounts are references only. They must never become a sell price by
+    matching the current listing_price field.
     """
     if str(getattr(listing, "source_type", "") or "").strip().lower() != "amazon_vine":
         return False
@@ -307,47 +307,16 @@ def has_authorized_vine_import_listing_price(listing: Any) -> bool:
         and imported.get("source_field") in {"Listing Price", "Approved Listing Price"}
     ):
         return True
-
-    # Amazon's Vine export labels this source value explicitly as Estimated
-    # Tax Value. Accept only when the recorded source amount exactly matches
-    # the current positive ask; never reinterpret it as MSRP or a live offer.
-    etv = _positive_price(metadata.get("estimated_tax_value"))
-    imported_etv = metadata.get("vine_imported_etv") if isinstance(metadata.get("vine_imported_etv"), dict) else {}
-    if etv is None:
-        etv = _positive_price(imported_etv.get("amount"))
-    if etv is None:
-        raw_row = metadata.get("raw_row_json") if isinstance(metadata.get("raw_row_json"), dict) else {}
-        for key, value in raw_row.items():
-            if " ".join(str(key).strip().lower().split()) == "estimated tax value":
-                etv = _positive_price(value)
-                break
-    if etv is not None and round(etv, 2) == round(ask, 2):
-        return True
-
-    # Amazon offer/MSRP evidence must be tied to this Vine product. A matching
-    # offer amount and an ASIN-bound source fact are required for current offer
-    # prices; MSRP remains explicitly labeled as MSRP in pricing provenance.
     pricing = (getattr(listing, "marketplace_data", None) or {}).get("pricing_analysis", {})
     pricing = pricing if isinstance(pricing, dict) else {}
     provenance = _pricing_provenance(pricing)
-    facts = metadata.get("amazon_product_facts") if isinstance(metadata.get("amazon_product_facts"), dict) else {}
-    asin = str(metadata.get("asin") or "").strip().upper()
-    matched_asin = str(metadata.get("amazon_match_asin") or "").strip().upper()
-    fact_asin = str(facts.get("asin") or "").strip().upper()
-    match_confirmed = bool(asin and (matched_asin == asin or fact_asin == asin))
-    if provenance in {"asin_matched_amazon_offer", "amazon_current_price"}:
-        fact_price = _positive_price(facts.get("current_price"))
-        saved_offer = _positive_price(pricing.get("amazon_current_price"))
-        source_version = str(facts.get("price_source") or pricing.get("price_evidence_version") or "")
-        return bool(
-            match_confirmed
-            and source_version == "asin_product_offer_widget_v2"
-            and ((fact_price is not None and round(fact_price, 2) == round(ask, 2))
-                 or (saved_offer is not None and round(saved_offer, 2) == round(ask, 2)))
-        )
-    if provenance in {"source_msrp", "source_retail"}:
-        return bool(match_confirmed and (metadata.get("amazon_source_page_url") or metadata.get("amazon_product_facts")))
-    return False
+    recovery = metadata.get("recovery") if isinstance(metadata.get("recovery"), dict) else {}
+    locked = recovery.get("operator_locked_fields") if isinstance(recovery.get("operator_locked_fields"), list) else []
+    return bool(
+        "listing_price" in locked or "price" in locked
+        or provenance in {"operator", "operator_override", "operator_manual", "manual"}
+        or metadata.get("operator_approved_price_at")
+    )
 
 
 def resolve_authoritative_listing_price(listing: Any) -> float | None:
@@ -367,16 +336,12 @@ def resolve_authoritative_listing_price(listing: Any) -> float | None:
     pricing = marketplace_data.get("pricing_analysis") if isinstance(marketplace_data, dict) else None
     pricing = pricing if isinstance(pricing, dict) else {}
     provenance = _pricing_provenance(pricing)
-    # The operator accepts Amazon Vine pricing as-is for the review workflow.
-    # Keep the actual numeric ask unchanged; readiness/review is not a claim
-    # that this value is independently researched. Final submission still
-    # requires a positive price and the normal explicit operator approval.
+    # Vine rows need a real asking-price source or an operator-selected price.
+    # A machine-created positive amount can be stale, an ETV, or Amazon retail.
     if str(getattr(listing, "source_type", "") or "").strip().lower() == "amazon_vine":
         vine_ask = _positive_price(getattr(listing, "listing_price", None))
-        if vine_ask is not None:
+        if vine_ask is not None and has_authorized_vine_import_listing_price(listing):
             return round(vine_ask, 2)
-        # A suggested price, ETV reference, or pricing-analysis fallback is
-        # not an existing Vine selling price and must not silently fill it.
         return None
     operator_locked = False
     source_metadata = getattr(listing, "source_metadata", None)

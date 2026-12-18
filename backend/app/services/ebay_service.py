@@ -75,9 +75,11 @@ def _ebay_effective_price(listing: Listing) -> Any:
     manual_reason = str(marketplace_data.get("manual_price_override_reason") or "").strip()
     if manual_price not in (None, "") and manual_reason:
         return manual_price
-    # The operator accepts existing Vine asks as-is; source/provenance checks
-    # remain relevant to timeline-derived inventory, not Amazon Vine review.
+    # Vine ETV, Amazon retail offers, and legacy machine values are references
+    # only. Require an explicit imported ask or recorded operator choice.
     if source_type == "amazon_vine":
+        if not has_authorized_vine_import_listing_price(listing):
+            return None
         try:
             vine_price = float(listing.listing_price)
         except (TypeError, ValueError, OverflowError):

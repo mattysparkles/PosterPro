@@ -16,16 +16,84 @@ from app.api.schemas import (
 from app.core.auth import ensure_user_owns_resource, ensure_vine_access, get_current_user
 from app.core.config import settings
 from app.core.database import get_db
-from app.models.models import Image, Listing, VineImageRecoveryJob, VineImportBatch, VineImportItem, User
+from app.models.models import Image, Listing, PricingResearchJob, VineImageRecoveryJob, VineImportBatch, VineImportItem, User
 from app.services.process_notifications import create_process_notification
 from app.services.vine_import_service import VineImportService
 from app.services.vine_image_recovery import candidate_file_exists, candidate_media_identity, inspect_candidate_file, serialize_job
 from app.services.preflight_queue import invalidate_marketplace_preflight, queue_listing_marketplace_preflight
-from app.workers.tasks import build_vine_batch_drafts_task, repair_recent_vine_images_task
+from app.workers.tasks import build_vine_batch_drafts_task, recover_vine_pricing_task, repair_recent_vine_images_task
 
 router = APIRouter(prefix="/imports/vine", tags=["vine-imports"])
 service = VineImportService()
 logger = logging.getLogger(__name__)
+
+
+def _positive_amount(value):
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return amount > 0 and amount < float("inf")
+
+
+@router.get("/pricing-recovery")
+def vine_pricing_recovery_status(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Current production-scoped Vine price evidence and durable recovery jobs."""
+    ensure_vine_access(current_user)
+    rows = db.execute(select(Listing).where(Listing.user_id == current_user.id, Listing.source_type == "amazon_vine")).scalars().all()
+    counts = {
+        "active_vine_listings": 0,
+        "positive_asking_price": 0,
+        "operator_or_import_approved_ask": 0,
+        "suggested_price": 0,
+        "amazon_reference_price": 0,
+        "imported_etv": 0,
+        "no_usable_price_evidence": 0,
+        "stale_research": 0,
+    }
+    for listing in rows:
+        labels = listing.custom_labels if isinstance(listing.custom_labels, list) else []
+        if listing.sold_at or (listing.quantity is not None and listing.quantity <= 0) or str(getattr(listing.status, "value", listing.status)).lower() in {"archived", "rejected", "sold", "deleted"} or any(str(label).lower() in {"archived_vine", "archived_sold", "sold", "deleted"} for label in labels):
+            continue
+        counts["active_vine_listings"] += 1
+        source = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
+        imported = source.get("vine_imported_listing_price") if isinstance(source.get("vine_imported_listing_price"), dict) else {}
+        etv = source.get("vine_imported_etv") if isinstance(source.get("vine_imported_etv"), dict) else {}
+        facts = source.get("amazon_product_facts") if isinstance(source.get("amazon_product_facts"), dict) else {}
+        market = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
+        analysis = market.get("pricing_analysis") if isinstance(market.get("pricing_analysis"), dict) else {}
+        ask = _positive_amount(listing.listing_price)
+        suggested = _positive_amount(listing.suggested_price)
+        counts["positive_asking_price"] += int(ask)
+        counts["suggested_price"] += int(suggested)
+        explicit = _positive_amount(imported.get("amount")) and imported.get("source_field") in {"Listing Price", "Approved Listing Price"} and round(float(imported.get("amount")), 2) == round(float(listing.listing_price or 0), 2)
+        recovery = source.get("recovery") if isinstance(source.get("recovery"), dict) else {}
+        locked = recovery.get("operator_locked_fields") if isinstance(recovery.get("operator_locked_fields"), list) else []
+        provenance = str(analysis.get("provenance") or analysis.get("price_source") or "").lower()
+        operator_owned = "listing_price" in locked or provenance in {"operator", "manual"} or bool(source.get("operator_approved_price_at"))
+        counts["operator_or_import_approved_ask"] += int(bool(ask and (explicit or operator_owned)))
+        counts["amazon_reference_price"] += int(_positive_amount(facts.get("current_price") or facts.get("retail_price") or facts.get("list_price")))
+        counts["imported_etv"] += int(_positive_amount(source.get("estimated_tax_value") or etv.get("amount")))
+        if not (ask or suggested or _positive_amount(facts.get("current_price") or facts.get("retail_price") or facts.get("list_price"))):
+            counts["no_usable_price_evidence"] += 1
+        if analysis.get("stale") is True:
+            counts["stale_research"] += 1
+    jobs = db.execute(select(PricingResearchJob).where(PricingResearchJob.user_id == current_user.id, PricingResearchJob.status.like("AUTO_%"))).scalars().all()
+    job_counts = {key: sum(1 for job in jobs if job.status == key) for key in ("AUTO_QUEUED", "AUTO_PROCESSING", "AUTO_COMPLETED", "AUTO_BLOCKED", "AUTO_FAILED")}
+    return {"counts": counts, "recovery_jobs": job_counts, "research_scope": "read-only eBay active asking comparisons; these are not sold evidence and do not change listing prices"}
+
+
+@router.post("/pricing-recovery/run")
+def run_vine_pricing_recovery(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ensure_vine_access(current_user)
+    job = recover_vine_pricing_task.delay(int(current_user.id), 5, False)
+    return {"status": "queued", "task_id": str(job.id), "batch_limit": 5, "scope": "read-only evidence research; no asking price or approval is changed"}
 
 
 @router.get("/image-recovery-jobs")

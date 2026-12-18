@@ -1769,6 +1769,14 @@ export async function fetchVineBatches() {
   return jsonFetch(`${API_BASE}/imports/vine/batches`);
 }
 
+export async function fetchVinePricingRecovery() {
+  return jsonFetch(`${API_BASE}/imports/vine/pricing-recovery`);
+}
+
+export async function runVinePricingRecovery() {
+  return jsonFetch(`${API_BASE}/imports/vine/pricing-recovery/run`, { method: "POST" });
+}
+
 export async function fetchVineBatch(batchId) {
   return jsonFetch(`${API_BASE}/imports/vine/batches/${batchId}`);
 }

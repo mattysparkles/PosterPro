@@ -174,13 +174,14 @@ export default function ListingsToolbar({
               <div className="relative">
                 <select
                   value={sortBy}
-                  onChange={(event) => { setSortBy(event.target.value); onFiltersChanged?.(); }}
+                  onChange={(event) => { const value = event.target.value; setSortBy(value); if (value === 'item_number') setSortDir('desc'); onFiltersChanged?.(); }}
                   className="pp-input h-10 w-full appearance-none rounded-[10px] border border-[#e5e7eb] bg-white px-3 pr-10 text-sm text-[#101828] outline-none focus:border-[#2563eb] focus:ring-4 focus:ring-[#2563eb]/12"
                   aria-label="Sort listings"
                 >
                   {[
                     { value: 'updated', label: 'Updated' },
                     { value: 'created', label: 'Created' },
+                    { value: 'item_number', label: 'Item ID' },
                     { value: 'price', label: 'Price' },
                     { value: 'title', label: 'Title' },
                     { value: 'source', label: 'Source' },

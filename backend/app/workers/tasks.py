@@ -29,6 +29,7 @@ from app.models.models import (
     MarketplaceCrosspostJob,
     MarketplaceImportJob,
     MarketplaceListing,
+    PricingResearchJob,
     VineImportItem,
     VineImageRecoveryJob,
     StorageUnitBatch,
@@ -243,6 +244,12 @@ def build_vine_batch_drafts_task(self, batch_id: int, user_id: int) -> dict[str,
             batch.stats_json = stats
             db.add(batch)
             db.commit()
+        # Research begins as soon as fresh listing records exist; Beat remains
+        # the restart-safe fallback if this immediate enqueue is unavailable.
+        try:
+            recover_vine_pricing_task.delay(int(user_id), 5, False)
+        except Exception:
+            logger.exception("Vine pricing recovery enqueue failed; scheduled recovery will retry", extra={"batch_id": int(batch_id), "user_id": int(user_id)})
         return {"batch_id": int(batch_id), "status": "complete", "result": result}
     except Exception as exc:  # noqa: BLE001
         db.rollback()
@@ -1793,6 +1800,135 @@ def research_google_intake_pricing_task(self, limit: int = 5, dry_run: bool = Fa
                     db.commit()
                 result["failed"] += 1
                 result["items"].append({"listing_id": listing.id, "status": "unavailable", "error": str(exc)[:300]})
+        return result
+    finally:
+        db.close()
+
+
+@celery_app.task(name="recover_vine_pricing", bind=True, max_retries=None)
+def recover_vine_pricing_task(self, user_id: int | None = None, limit: int = 5, dry_run: bool = False) -> dict[str, Any]:
+    """Durably gather bounded, read-only pricing evidence for active Vine rows.
+
+    Browse results are active asking prices, never sold evidence. This task
+    persists the analysis and its status for review, but never changes either
+    listing_price or suggested_price and never approves/publishes a listing.
+    """
+    from app.models.models import PricingResearchJob
+
+    db = SessionLocal()
+    now = datetime.now(UTC).replace(tzinfo=None)
+    max_items = max(1, min(int(limit), 10))
+    try:
+        query = select(Listing).where(
+            Listing.source_type == "amazon_vine",
+            Listing.sold_at.is_(None),
+            Listing.quantity > 0,
+            Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
+            or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%"))),
+            or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%"))),
+        )
+        if user_id is not None:
+            query = query.where(Listing.user_id == int(user_id))
+        candidates = db.execute(query.order_by(Listing.updated_at.asc(), Listing.id.asc()).limit(1200).with_for_update(skip_locked=True)).scalars().all()
+        latest_jobs: dict[int, PricingResearchJob] = {}
+        jobs = db.execute(
+            select(PricingResearchJob)
+            .where(PricingResearchJob.status.like("AUTO_%"))
+            .order_by(PricingResearchJob.updated_at.desc(), PricingResearchJob.id.desc())
+        ).scalars().all()
+        for job in jobs:
+            latest_jobs.setdefault(int(job.listing_id), job)
+
+        selected: list[tuple[Listing, PricingResearchJob]] = []
+        counts = {"active_vine": len(candidates), "already_current": 0, "retry_wait": 0, "terminal": 0}
+        for listing in candidates:
+            marketplace = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
+            analysis = marketplace.get("pricing_analysis") if isinstance(marketplace.get("pricing_analysis"), dict) else {}
+            researched = analysis.get("external_research_date")
+            try:
+                researched_at = datetime.fromisoformat(str(researched).replace("Z", "+00:00")) if researched else None
+                if researched_at and researched_at.tzinfo:
+                    researched_at = researched_at.replace(tzinfo=None)
+            except (TypeError, ValueError):
+                researched_at = None
+            prior = latest_jobs.get(int(listing.id))
+            if researched_at and (now - researched_at).total_seconds() < 7 * 86400 and prior and prior.status == "AUTO_COMPLETED":
+                counts["already_current"] += 1
+                continue
+            if prior:
+                age = (now - (prior.updated_at.replace(tzinfo=None) if prior.updated_at and prior.updated_at.tzinfo else prior.updated_at or now)).total_seconds()
+                if prior.status == "AUTO_PROCESSING" and age < 1800:
+                    counts["retry_wait"] += 1
+                    continue
+                if prior.status == "AUTO_QUEUED" and age < 1800:
+                    counts["retry_wait"] += 1
+                    continue
+                if prior.status in {"AUTO_QUEUED", "AUTO_PROCESSING"} and age >= 1800:
+                    if int(prior.attempt_count or 0) >= 3:
+                        prior.status = "AUTO_FAILED"
+                        prior.error_detail = prior.error_detail or "Recovery lease expired after three attempts."
+                        db.add(prior)
+                        counts["terminal"] += 1
+                        continue
+                elif prior.status in {"AUTO_BLOCKED", "AUTO_FAILED"}:
+                    if int(prior.attempt_count or 0) >= 3:
+                        counts["terminal"] += 1
+                        continue
+                    if age < min(6 * 3600, 300 * (2 ** max(0, int(prior.attempt_count or 0)))):
+                        counts["retry_wait"] += 1
+                        continue
+                elif prior.status == "AUTO_COMPLETED" and not (researched_at and now - researched_at >= timedelta(days=7)):
+                    counts["already_current"] += 1
+                    continue
+            if dry_run:
+                selected.append((listing, prior))
+            else:
+                job = prior or PricingResearchJob(user_id=int(listing.user_id), listing_id=int(listing.id), status="AUTO_QUEUED", attempt_count=0)
+                job.user_id = int(listing.user_id)
+                job.status = "AUTO_QUEUED"
+                job.error_detail = None
+                db.add(job)
+                db.flush()
+                selected.append((listing, job))
+            if len(selected) >= max_items:
+                break
+        if dry_run:
+            return {"status": "dry_run", **counts, "selected": len(selected), "listing_ids": [row.id for row, _ in selected]}
+        db.commit()
+
+        result: dict[str, Any] = {"status": "complete", **counts, "selected": len(selected), "researched": 0, "blocked": 0, "failed": 0, "items": []}
+        for listing, job in selected:
+            job.status = "AUTO_PROCESSING"
+            job.attempt_count = int(job.attempt_count or 0) + 1
+            job.error_detail = None
+            db.add(job)
+            db.commit()
+            try:
+                analysis = asyncio.run(refresh_listing_external_pricing(db, listing))
+                status = str(analysis.get("external_research_status") or "unknown")
+                job = db.get(PricingResearchJob, job.id)
+                job.status = "AUTO_COMPLETED" if status in {"results", "no_results", "insufficient_identity"} else "AUTO_BLOCKED"
+                job.error_detail = analysis.get("external_research_warning") if job.status == "AUTO_BLOCKED" else None
+                db.add(job)
+                db.commit()
+                result["researched" if status == "results" else "blocked"] += 1
+                result["items"].append({
+                    "listing_id": int(listing.id), "job_id": int(job.id), "status": status,
+                    "active_asking_count": int(analysis.get("external_active_asking_count") or 0),
+                    "sold_comparable_count": int(analysis.get("external_sold_comparable_count") or 0),
+                    "recommendation_eligible": analysis.get("recommendation_eligible") is True,
+                    "unverified_estimate": analysis.get("unverified_estimate"),
+                })
+            except Exception as exc:  # one provider or identity failure must not strand the chunk
+                db.rollback()
+                job = db.get(PricingResearchJob, job.id)
+                if job:
+                    job.status = "AUTO_FAILED" if int(job.attempt_count or 0) >= 3 else "AUTO_BLOCKED"
+                    job.error_detail = str(exc)[:1000]
+                    db.add(job)
+                    db.commit()
+                result["failed"] += 1
+                result["items"].append({"listing_id": int(listing.id), "job_id": int(job.id) if job else None, "status": "unavailable", "error": str(exc)[:300]})
         return result
     finally:
         db.close()

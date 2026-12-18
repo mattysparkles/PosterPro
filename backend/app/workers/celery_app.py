@@ -57,6 +57,7 @@ celery_app.conf.update(
         # pipeline or make its progress depend on an operator session.
         "resume_incomplete_listings": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 8},
         "research_google_intake_pricing": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 6},
+        "recover_vine_pricing": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 6},
         "reevaluate_legacy_recovery_attention": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 7},
         "refresh_listing_marketplace_preflight": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 8},
         "*": {"queue": "posterpro", "routing_key": "posterpro"},
@@ -183,6 +184,13 @@ celery_app.conf.update(
             "task": "research_google_intake_pricing",
             "schedule": crontab(minute="*/15"),
             "args": [5, False],
+        },
+        # Vine pricing recovery gathers bounded read-only eBay asking evidence.
+        # It never converts ETV/asking prices into approved marketplace asks.
+        "recover-vine-pricing-every-15m": {
+            "task": "recover_vine_pricing",
+            "schedule": crontab(minute="*/15"),
+            "args": [None, 5, False],
         },
         # Recovered Google-photo inventory is a separate durable intake lane.
         # It must not depend on a browser session or on a human invoking the

@@ -242,3 +242,37 @@ async def test_refresh_pricing_persists_real_active_asking_evidence_and_sold_com
     assert stored["external_research_source"] == "ebay_browse_active"
     assert stored["included_comps"][0]["source_record_id"] == "v1|test|0"
     assert stored["included_comps"][0]["shipping_inclusive"] is True
+
+
+@pytest.mark.anyio
+async def test_vine_external_research_ignores_unproven_legacy_ask(monkeypatch, db_session):
+    from app.services import external_pricing_research
+    from app.services.pricing_intelligence_service import PricingIntelligenceService
+
+    user = User(email="vine-unproven-price@example.com", role="operator")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id, source_type="amazon_vine", status=ListingStatus.draft,
+        title="Acme Model 123 Widget", description="Exact Acme Model 123 Widget",
+        condition="New", quantity=1, listing_price=30,
+        source_metadata={"estimated_tax_value": 30},
+    )
+    db_session.add(listing)
+    db_session.commit()
+
+    async def fake_search(_listing):
+        return {"status": "no_results", "source": "ebay_browse_active", "comparables": [], "active_asking_count": 0, "sold_comparable_count": 0}
+
+    captured = {}
+
+    def fake_recommend(_self, _db, listing_id, **kwargs):
+        captured.update(kwargs)
+        return {"listing_id": listing_id, "recommendation_eligible": False, "recommended_price": None}
+
+    monkeypatch.setattr(external_pricing_research, "search_ebay_active_comparables", fake_search)
+    monkeypatch.setattr(PricingIntelligenceService, "recommend_price", fake_recommend)
+    await external_pricing_research.refresh_listing_external_pricing(db_session, listing)
+
+    assert captured["ignore_unproven_listing_price"] is True
+    assert db_session.get(Listing, listing.id).listing_price == 30

@@ -321,6 +321,7 @@ def test_verified_flat_tier_policy_overrides_stale_shipping_setup_marker(db_sess
         user_id=user.id, source_type="amazon_vine", processing_state="complete",
         title="Prepared product", description="A complete product description for review.",
         listing_price=24.99, category_id="123", category_suggestion="Verified category",
+        source_metadata={"recovery":{"operator_locked_fields":["listing_price"]}},
         listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
         condition_data={"operator_review_required": False},
         shipping_profile={"shipping_setup_required": True, "shipping_charge_mode": "setup_required", "mode": "setup_required"},
@@ -348,7 +349,7 @@ def test_flat_and_free_ebay_tiers_ignore_amazon_estimated_package_measurements(d
             item_specifics={}, listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
             condition_data={"operator_review_required": False},
             shipping_profile={"package_weight": 1.4, "package_dimensions": {"length": 12, "width": 8, "height": 3}, "estimated": True, "estimated_fields": ["package_weight", "package_dimensions"], "provenance": {"package_weight": "amazon_product_page", "package_dimensions": "amazon_product_page"}, "manual_measurement_needed": True, "shipping_setup_required": True, "shipping_charge_mode": "setup_required", "mode": "setup_required", "fulfillment_policy_id": policy_id},
-            source_metadata={"category_validation": {"status": "valid_local", "category_id": "43503", "full_path": "Root > Home & Garden > Home Organization > Closet Organizers"}},
+            source_metadata={"category_validation": {"status": "valid_local", "category_id": "43503", "full_path": "Root > Home & Garden > Home Organization > Closet Organizers"}, "recovery":{"operator_locked_fields":["listing_price"]}},
             marketplace_data={"targets": ["ebay"], "shipping": {"fulfillment_policy_id": policy_id}},
         )
         result = canonical_listing_readiness(listing, marketplace="ebay")
@@ -385,7 +386,7 @@ def test_complete_import_with_missing_preflight_waits_for_automatic_check_withou
         listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
         condition_data={"operator_review_required": False},
         shipping_profile={"manual_measurement_needed": False},
-        source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}},
+        source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}, "recovery":{"operator_locked_fields":["listing_price"]}},
         marketplace_data={"targets": ["ebay"]},
     )
     result = canonical_listing_readiness(listing)
@@ -616,7 +617,7 @@ def test_photo_derived_category_model_price_21_60_cannot_reach_needs_review(db_s
     assert result["publishable"] is False
 
 
-def test_vine_estimated_tax_value_is_accepted_as_initial_price_with_etv_provenance(db_session):
+def test_vine_estimated_tax_value_is_reference_only_and_does_not_authorize_asking_price(db_session):
     user = User(email="readiness-vine-etv-not-market-price@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="amazon_vine", processing_state="complete", needs_review=True,
@@ -633,14 +634,14 @@ def test_vine_estimated_tax_value_is_accepted_as_initial_price_with_etv_provenan
         }},
     )
     result = canonical_listing_readiness(listing)
-    assert not any("pricing research" in reason.lower() for reason in result["blocking_reasons"]), result
+    assert any("selling price" in reason.lower() for reason in result["blocking_reasons"]), result
     assert result["publishable"] is False
-    assert resolve_authoritative_listing_price(listing) == 14.99
+    assert resolve_authoritative_listing_price(listing) is None
     listing.source_metadata = {"recovery": {"operator_locked_fields": ["listing_price"]}}
     assert resolve_authoritative_listing_price(listing) == 14.99
 
 
-def test_vine_positive_existing_ask_is_accepted_independent_of_price_provenance(db_session):
+def test_vine_positive_legacy_ask_without_source_or_operator_provenance_is_blocked(db_session):
     user = User(email="readiness-vine-price-research-required@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="amazon_vine", processing_state="complete", needs_review=True,
@@ -656,13 +657,13 @@ def test_vine_positive_existing_ask_is_accepted_independent_of_price_provenance(
     )
     _stamp_current_preflight(listing)
     result = canonical_listing_readiness(listing)
-    assert resolve_authoritative_listing_price(listing) == 19.07
+    assert resolve_authoritative_listing_price(listing) is None
     assert result["queue"] == "NEEDS_REVIEW", {key: result.get(key) for key in ("queue", "processing_complete", "fresh_preflight_ready", "destination_preflight_pending", "shipping_setup_required", "review_required", "canonical_blocking_reasons", "attention_required", "reviewable_destinations", "destination_readiness")}
-    assert result["price_required_for_publication"] is False
-    assert not any("pricing research" in reason.lower() or "unsupported estimate" in reason.lower() for reason in result["blocking_reasons"])
+    assert result["price_required_for_publication"] is True
+    assert any("selling price" in reason.lower() for reason in result["blocking_reasons"])
 
 
-def test_saved_positive_vine_price_clears_stale_persisted_price_missing_blocker(db_session):
+def test_operator_owned_vine_price_clears_stale_persisted_price_missing_blocker(db_session):
     user = User(email="readiness-vine-stale-price-blocker@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="amazon_vine", processing_state="needs_attention",
@@ -672,6 +673,7 @@ def test_saved_positive_vine_price_clears_stale_persisted_price_missing_blocker(
         condition="New", listing_images=[{"storage_path":"/media/lantern.jpg", "operator_state":"approved", "role":"primary"}],
         condition_data={"condition_bucket":"new", "operator_review_required":False},
         shipping_profile={"package_weight":1, "package_dimensions":{"length":8,"width":6,"height":4}},
+        source_metadata={"recovery":{"operator_locked_fields":["listing_price"]}},
         marketplace_data={"pricing_analysis":{"provenance":"vine_etv_fallback"}},
     )
     result = canonical_listing_readiness(listing)
@@ -689,7 +691,7 @@ def test_vine_missing_price_is_attention_with_simple_set_price_action(db_session
         listing_images=[{"storage_path":"/media/lantern.jpg", "operator_state":"approved", "role":"primary"}],
         condition="New", condition_data={"condition_bucket":"new", "operator_review_required":False},
         shipping_profile={"package_weight":1, "package_dimensions":{"length":8,"width":6,"height":4}},
-        source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}},
+        source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}, "recovery":{"operator_locked_fields":["listing_price"]}},
         marketplace_data={"targets":["ebay"], "pricing_analysis":{"provenance":"vine_etv_fallback"}},
     )
     result = canonical_listing_readiness(listing)
@@ -853,7 +855,7 @@ def test_fresh_passing_destination_is_required_for_needs_review(db_session):
         listing_images=[{"storage_path":"/media/lantern.jpg", "operator_state":"approved", "role":"primary"}],
         condition="New", condition_data={"condition_bucket":"new", "operator_review_required":False},
         shipping_profile={"package_weight":1, "package_dimensions":{"length":8,"width":6,"height":4}},
-        source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}},
+        source_metadata={"category_validation":{"status":"valid_local","category_id":"123","full_path":"Home & Garden > Lighting"}, "recovery":{"operator_locked_fields":["listing_price"]}},
         marketplace_data={"targets":["ebay"], "marketplace_preflight":{"by_marketplace":{"ebay":_preflight("ready_with_warnings")}}},
     )
     _stamp_current_preflight(listing)
@@ -1607,9 +1609,9 @@ def test_vine_imported_ask_and_etv_pass_price_gate_with_distinct_provenance(db_s
 
     etv_listing = Listing(**{**base, "listing_price": 22.0}, source_metadata={"estimated_tax_value": 22.0, "raw_row_json": {"Estimated Tax Value": "22.00"}},
         marketplace_data={"pricing_analysis": {"provenance": "vine_etv_fallback", "price_source": "vine_estimated_tax_value_fallback", "recommendation_eligible": False}})
-    assert has_authorized_vine_import_listing_price(etv_listing)
-    assert resolve_authoritative_listing_price(etv_listing) == 22.0
-    assert not any("pricing research" in str(x).lower() for x in canonical_listing_readiness(etv_listing)["blocking_reasons"])
+    assert not has_authorized_vine_import_listing_price(etv_listing)
+    assert resolve_authoritative_listing_price(etv_listing) is None
+    assert any("selling price" in str(x).lower() for x in canonical_listing_readiness(etv_listing)["blocking_reasons"])
 
     for invalid in (None, 0, -1, "malformed"):
         blocked = Listing(**{**base, "listing_price": invalid}, source_metadata={"estimated_tax_value":22.0},
@@ -1618,16 +1620,16 @@ def test_vine_imported_ask_and_etv_pass_price_gate_with_distinct_provenance(db_s
         assert resolve_authoritative_listing_price(blocked) is None
 
 
-def test_matching_asin_retail_offer_is_usable_vine_price_evidence(db_session):
+def test_matching_asin_retail_offer_is_reference_only_for_vine_pricing(db_session):
     user=User(email="readiness-vine-offer-price@example.com"); db_session.add(user); db_session.flush()
     listing=Listing(user_id=user.id,source_type="amazon_vine",title="Acme Outdoor Utility Lantern",listing_price=22.0,
         marketplace_data={"pricing_analysis":{"provenance":"asin_matched_amazon_offer","price_source":"amazon_current_price","amazon_current_price":22.0,"recommendation_eligible":False}},
         source_metadata={"asin":"B000000001","amazon_match_asin":"B000000001","amazon_product_facts":{"current_price":22.0,"price_source":"asin_product_offer_widget_v2"}})
-    assert has_authorized_vine_import_listing_price(listing)
-    assert resolve_authoritative_listing_price(listing)==22.0
+    assert not has_authorized_vine_import_listing_price(listing)
+    assert resolve_authoritative_listing_price(listing) is None
     assert listing.listing_price==22.0
     reasons = [str(x).lower() for x in canonical_listing_readiness(listing)["blocking_reasons"]]
-    assert not any("pricing research" in x for x in reasons)
+    assert any("selling price" in x for x in reasons)
 
 
 def test_manual_positive_operator_price_remains_authoritative(db_session):

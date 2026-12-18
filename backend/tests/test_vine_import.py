@@ -2250,10 +2250,11 @@ def test_vine_draft_uses_amazon_facts_for_category_price_shipping_and_rewritten_
     listing = db_session.get(Listing, item.listing_id)
     assert listing is not None
     assert listing.category_suggestion.endswith("Pool Pumps")
-    assert listing.listing_price == 8.99
-    assert listing.suggested_price == 8.99
-    assert listing.marketplace_data["shipping"]["buyer_pays_shipping"] is True
-    assert listing.marketplace_data["shipping"]["free_shipping"] is False
+    assert listing.listing_price is None
+    assert listing.suggested_price is None
+    assert listing.marketplace_data["pricing_analysis"]["reference_market_price"] == 8.99
+    assert listing.marketplace_data["pricing_analysis"]["needs_price_research"] is True
+    assert listing.marketplace_data["shipping"]["shipping_setup_required"] is True
     assert "Original Amazon copy" not in (listing.description or "")
     assert listing.source_metadata["amazon_product_facts"]["current_price"] == 8.99
 
@@ -2323,8 +2324,9 @@ def test_vine_draft_uses_seller_paid_shipping_at_ten_or_more(monkeypatch, db_ses
     service.create_listing_drafts(db_session, batch=batch, item_ids=[item.id], allow_drafts_without_media=True)
     listing = db_session.get(Listing, item.listing_id)
     assert listing is not None
-    assert listing.marketplace_data["shipping"]["buyer_pays_shipping"] is True
-    assert listing.marketplace_data["shipping"]["free_shipping"] is False
+    assert listing.listing_price is None
+    assert listing.marketplace_data["pricing_analysis"]["reference_market_price"] == 10.00
+    assert listing.marketplace_data["shipping"]["shipping_setup_required"] is True
 
 
 def test_vine_shipping_price_rule_keeps_both_verified_ebay_tiers():
@@ -2358,8 +2360,9 @@ def test_vine_category_and_pricing_policy_uses_product_facts_without_etv():
     pricing = service._pricing_from_amazon(pool_pump, amazon_facts={"current_price": 8.99, "price_source": "asin_product_offer_widget_v2"})
     assert category.endswith("Pool Pumps")
     assert source == "keyword_rules"
-    assert pricing["listing_price"] == 8.99
-    assert pricing["price_source"] == "amazon_current_price"
+    assert pricing["listing_price"] is None
+    assert pricing["reference_market_price"] == 8.99
+    assert pricing["price_source"] == "needs_price_research"
 
 
 def test_vine_etv_is_reference_only_and_never_becomes_selling_price():
@@ -2458,8 +2461,10 @@ def test_shared_shipping_policy_charges_buyer_below_twenty_five_dollars():
 def test_vine_pricing_prefers_current_amazon_price_over_etv():
     item = VineImportItem(product_name="Example", estimated_tax_value=46.82, asin="B000000000", amazon_match_asin="B000000000", amazon_match_status="matched")
     pricing = VineImportService()._pricing_from_amazon(item, amazon_facts={"current_price": 41.0, "price_source": "asin_product_offer_widget_v2"})
-    assert pricing["listing_price"] == 41.0
-    assert pricing["price_source"] == "amazon_current_price"
+    assert pricing["listing_price"] is None
+    assert pricing["reference_market_price"] == 41.0
+    assert pricing["vine_etv_reference"] == 46.82
+    assert pricing["price_source"] == "needs_price_research"
 
 
 def test_vine_normalized_facts_detects_substantive_evidence():
@@ -3389,7 +3394,8 @@ def test_synthetic_new_vine_batch_is_quality_ready_on_first_pass(db_session, mon
     missing = next(listing for listing in listings if not listing.image_urls)
     assert missing.processing_state == "needs_attention" and missing.needs_review is False
     priced = next(listing for listing in listings if listing.title == "RV Organizer")
-    assert priced.listing_price == 12.50  # current Amazon price beats ETV
+    assert priced.listing_price is None  # current Amazon retail offer remains a reference only
+    assert priced.marketplace_data["pricing_analysis"]["reference_market_price"] == 12.50
     pool = next(listing for listing in listings if listing.title == "Portable Pool Pump")
     assert "Pool" in (pool.category_suggestion or "")
     assert len((pool.description or "").split()) >= 8

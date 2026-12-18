@@ -1,0 +1,80 @@
+from app.models.models import Listing, PricingResearchJob, User
+
+
+def test_vine_pricing_recovery_persists_read_only_research_and_is_idempotent(monkeypatch, db_session):
+    from app.workers import tasks
+
+    user = User(email="vine-pricing-worker@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        source_type="amazon_vine",
+        status="draft",
+        title="Acme Model A100 cordless tool",
+        quantity=1,
+        listing_price=None,
+        suggested_price=None,
+        source_metadata={"asin": "B001234567", "estimated_tax_value": 48.0},
+        marketplace_data={},
+    )
+    db_session.add(listing)
+    db_session.commit()
+    original_ask = listing.listing_price
+    original_suggestion = listing.suggested_price
+
+    async def fake_refresh(session, fresh_listing):
+        market = dict(fresh_listing.marketplace_data or {})
+        market["pricing_analysis"] = {
+            "external_research_status": "results",
+            "external_research_date": "2026-12-18T12:00:00+00:00",
+            "external_active_asking_count": 4,
+            "external_sold_comparable_count": 0,
+            "recommendation_eligible": False,
+            "unverified_estimate": {"amount": 31.5, "basis": "active asking prices only", "not_a_recommendation": True},
+        }
+        fresh_listing.marketplace_data = market
+        session.add(fresh_listing)
+        session.commit()
+        return market["pricing_analysis"]
+
+    monkeypatch.setattr(tasks, "refresh_listing_external_pricing", fake_refresh)
+    first = tasks.recover_vine_pricing_task.apply(args=[user.id, 1, False]).get()
+    db_session.expire_all()
+    saved = db_session.get(Listing, listing.id)
+    job = db_session.query(PricingResearchJob).filter_by(listing_id=listing.id).one()
+    assert first["researched"] == 1
+    assert job.status == "AUTO_COMPLETED"
+    assert saved.listing_price == original_ask
+    assert saved.suggested_price == original_suggestion
+    assert saved.marketplace_data["pricing_analysis"]["recommendation_eligible"] is False
+    assert saved.marketplace_data["pricing_analysis"]["unverified_estimate"]["basis"] == "active asking prices only"
+
+    second = tasks.recover_vine_pricing_task.apply(args=[user.id, 1, False]).get()
+    assert second["selected"] == 0
+    assert db_session.query(PricingResearchJob).filter_by(listing_id=listing.id).count() == 1
+
+
+def test_vine_pricing_recovery_records_provider_failure_for_bounded_retry(monkeypatch, db_session):
+    from app.workers import tasks
+
+    user = User(email="vine-pricing-failure@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(user_id=user.id, source_type="amazon_vine", status="draft", title="Useful product model Z9", quantity=1)
+    db_session.add(listing)
+    db_session.commit()
+
+    async def fail_refresh(_session, _listing):
+        raise RuntimeError("provider returned 503")
+
+    monkeypatch.setattr(tasks, "refresh_listing_external_pricing", fail_refresh)
+    result = tasks.recover_vine_pricing_task.apply(args=[user.id, 1, False]).get()
+    db_session.expire_all()
+    job = db_session.query(PricingResearchJob).filter_by(listing_id=listing.id).one()
+    assert result["failed"] == 1
+    assert job.status == "AUTO_BLOCKED"
+    assert job.attempt_count == 1
+    assert "503" in job.error_detail
+    assert listing.listing_price is None
+    assert listing.suggested_price is None
