@@ -419,10 +419,12 @@ async def test_needs_review_aggregate_excludes_vine_etv_fallback_prices(async_cl
     first = (await async_client.get("/listings", params={"queue": "review", "page": 1, "page_size": 1})).json()
     second = (await async_client.get("/listings", params={"queue": "review", "page": 2, "page_size": 25})).json()
     assert first["total"] == second["total"] == 2
-    assert first["aggregate_value"] == second["aggregate_value"] == 33.98
-    assert first["average_value"] == second["average_value"] == 33.98
-    assert first["priced_count"] == second["priced_count"] == 1
-    assert first["missing_price_count"] == second["missing_price_count"] == 1
+    # The only positive legacy amount is explicitly labeled as an ETV fallback,
+    # so it cannot contribute to a review-ready resale-price aggregate.
+    assert first["aggregate_value"] == second["aggregate_value"] == 0
+    assert first["average_value"] is second["average_value"] is None
+    assert first["priced_count"] == second["priced_count"] == 0
+    assert first["missing_price_count"] == second["missing_price_count"] == 2
     assert first["expected_sold_fee_min_total"] is None
     assert first["expected_sold_fee_max_total"] is None
     assert first["shipping_min_total"] is None
