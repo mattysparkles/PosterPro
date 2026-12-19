@@ -2479,6 +2479,11 @@ def test_repair_vine_listing_images_replaces_unsafe_sources_with_amazon_cache(db
     db_session.commit()
     db_session.refresh(user)
     monkeypatch.setattr(settings, "storage_root", tmp_path)
+    # This test verifies the already cached, downloaded image path. Keep it
+    # independent of live Amazon page availability and prevent a network
+    # fallback from replacing the expected cache result during the full suite.
+    monkeypatch.setattr(settings, "amazon_media_lookup_enabled", False)
+    monkeypatch.setattr(settings, "amazon_media_page_fallback_enabled", False)
 
     service = VineImportService()
     batch = service.create_batch_from_upload(
