@@ -27,6 +27,7 @@ from app.api import routes as listings_routes
 from app.api import marketplaces as marketplaces_api
 from app.api import sales as sales_api
 from app.api import intake as intake_api
+from app.api import storefront as storefront_api
 from app.api.sales import _ebay_fulfillment_counts
 from app.services.listing_specificity import classify_listing_reviewability, is_bare_identifier_title, is_caption_like_title
 from app.workers import tasks
@@ -2350,7 +2351,7 @@ async def test_ebay_inventory_sync_alias_uses_active_listing_sync(async_client, 
 
 
 @pytest.mark.anyio
-async def test_public_storefront_lists_only_published_items(async_client):
+async def test_public_storefront_lists_only_published_items(async_client, monkeypatch, tmp_path):
     register = await async_client.post(
         "/auth/register",
         json={
@@ -2361,6 +2362,11 @@ async def test_public_storefront_lists_only_published_items(async_client):
     )
     assert register.status_code == 201
     user_id = register.json()["user"]["id"]
+    media_root = tmp_path / "storage"
+    image_path = media_root / "storefront" / "live-item.jpg"
+    image_path.parent.mkdir(parents=True)
+    image_path.write_bytes(b"local item image")
+    monkeypatch.setattr(storefront_api.settings, "storage_root", str(media_root))
 
     published_id = seed_bucket_listing(
         user_id,
@@ -2420,6 +2426,74 @@ async def test_public_storefront_lists_only_published_items(async_client):
     assert analytics.status_code == 200
     assert analytics.json()["clicks"][0]["count"] == 1
     assert analytics.json()["conversions"] == "NOT_REPORTED_BY_MARKETPLACE"
+
+
+@pytest.mark.anyio
+async def test_public_storefront_serves_local_vine_catalog_images_without_remote_reference_urls(async_client, monkeypatch, tmp_path):
+    register = await async_client.post(
+        "/auth/register",
+        json={
+            "full_name": "Vine Catalog Owner",
+            "email": f"vine-storefront-{uuid4()}@example.com",
+            "password": "supersecret123",
+        },
+    )
+    assert register.status_code == 201
+    user_id = register.json()["user"]["id"]
+    media_root = tmp_path / "storage"
+    image_path = media_root / "amazon-vine" / "downloaded-product.jpg"
+    image_path.parent.mkdir(parents=True)
+    image_path.write_bytes(b"local downloaded image")
+    monkeypatch.setattr(storefront_api.settings, "storage_root", str(media_root))
+
+    listing_id = seed_bucket_listing(
+        user_id,
+        status=ListingStatus.PUBLISHED,
+        title="Vine catalog product",
+        listing_price=29.99,
+        source_type="amazon_vine",
+        image_urls=[],
+        listing_images=[
+            {
+                "storage_path": "/media/amazon-vine/downloaded-product.jpg",
+                "source_platform": "amazon_vine",
+                "operator_state": "suggested",
+                "is_reference": True,
+                "metadata": {"image_provenance": "product_catalog"},
+            },
+            {
+                "storage_path": "https://m.media-amazon.com/images/external-only.jpg",
+                "source_platform": "amazon_vine",
+                "operator_state": "suggested",
+                "is_reference": True,
+                "metadata": {"image_provenance": "product_catalog"},
+            },
+            {
+                "storage_path": "/media/amazon-vine/not-downloaded.jpg",
+                "source_platform": "amazon_vine",
+                "operator_state": "suggested",
+                "is_reference": True,
+                "metadata": {"image_provenance": "product_catalog"},
+            },
+        ],
+    )
+    db = database_module.SessionLocal()
+    db.add(StorefrontProfile(user_id=user_id, slug=f"vine-store-{user_id}", store_name="Vine Catalog", enabled=True))
+    db.commit()
+    db.close()
+
+    catalog = await async_client.get(f"/public/stores/vine-store-{user_id}/listings")
+    assert catalog.status_code == 200
+    item = next(row for row in catalog.json()["items"] if row["id"] == listing_id)
+    assert item["thumbnail_url"] == "/media/amazon-vine/downloaded-product.jpg"
+    assert item["thumbnail_is_catalog_reference"] is True
+    assert item["image_urls"] == ["/media/amazon-vine/downloaded-product.jpg"]
+    assert item["catalog_reference_image_urls"] == ["/media/amazon-vine/downloaded-product.jpg"]
+    assert "amazon.com" not in item["thumbnail_url"]
+
+    detail = await async_client.get(f"/public/stores/vine-store-{user_id}/products/{listing_id}")
+    assert detail.status_code == 200
+    assert detail.json()["product"]["catalog_reference_image_urls"] == ["/media/amazon-vine/downloaded-product.jpg"]
 
 
 @pytest.mark.anyio

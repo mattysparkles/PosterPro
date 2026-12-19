@@ -14,6 +14,7 @@ export default function StoreProduct({ store, product }) {
   const [checkoutError, setCheckoutError] = useState('');
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const images = product.image_urls?.length ? product.image_urls : product.thumbnail_url ? [product.thumbnail_url] : [];
+  const activeImageIsCatalogReference = (product.catalog_reference_image_urls || []).includes(images[active]);
   const createCheckout = async (event) => {
     event.preventDefault(); setCheckoutBusy(true); setCheckoutError('');
     try {
@@ -32,7 +33,8 @@ export default function StoreProduct({ store, product }) {
       <header className="border-b border-slate-200 bg-white"><div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4"><Link href={`/store/${store.slug}`} className="text-lg font-bold text-slate-950">{store.store_name}</Link><Link href={`/store/${store.slug}`} className="inline-flex items-center gap-2 text-sm font-semibold text-slate-700"><ArrowLeft size={17} /> Back to shop</Link></div></header>
       <div className="mx-auto grid max-w-7xl gap-10 px-5 py-8 lg:grid-cols-2 lg:py-12">
         <section aria-label="Product photos">
-          <div className="aspect-square overflow-hidden rounded-2xl bg-white shadow-sm">{images[active] ? <img src={toThumbnailImageUrl(images[active], 1200, 1200)} alt={product.title} className="h-full w-full object-contain" /> : <div className="grid h-full place-items-center text-slate-400">Photo unavailable</div>}</div>
+          <div className="relative aspect-square overflow-hidden rounded-2xl bg-white shadow-sm">{images[active] ? <img src={toThumbnailImageUrl(images[active], 1200, 1200)} alt={product.title} className="h-full w-full object-contain" /> : <div className="grid h-full place-items-center text-slate-400">Photo unavailable</div>}{activeImageIsCatalogReference ? <span className="pp-store-catalog-image-badge">Catalog image</span> : null}</div>
+          {activeImageIsCatalogReference ? <p className="mt-2 text-sm text-slate-500">Saved product catalog image shown for identification; the item is new in box.</p> : null}
           {images.length > 1 ? <div className="mt-3 flex gap-2 overflow-x-auto">{images.map((src, index) => <button key={src} aria-label={`Show photo ${index + 1}`} onClick={() => setActive(index)} className={`h-16 w-16 shrink-0 overflow-hidden rounded-lg border-2 ${index === active ? 'border-slate-900' : 'border-transparent'}`}><img src={toThumbnailImageUrl(src, 96, 96)} alt="" className="h-full w-full object-cover" /></button>)}</div> : null}
         </section>
         <section className="pt-2">

@@ -148,6 +148,38 @@ def _safe_marketplace_url(marketplace: str, raw_url: str | None, external_id: st
     return None
 
 
+def _local_media_url(path: str | None) -> str | None:
+    """Return a public media path only when the stored asset exists locally."""
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+        return None
+    root = Path(settings.storage_root).resolve()
+    if raw.startswith("/api/media/"):
+        relative = Path(raw.removeprefix("/api/media/"))
+    elif raw.startswith("/media/"):
+        relative = Path(raw.removeprefix("/media/"))
+    else:
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            try:
+                relative = candidate.resolve().relative_to(root)
+            except (ValueError, OSError):
+                return None
+        else:
+            relative = candidate
+    try:
+        resolved = (root / relative).resolve()
+        relative = resolved.relative_to(root)
+    except (ValueError, OSError):
+        return None
+    if not resolved.is_file():
+        return None
+    return f"/media/{relative.as_posix()}"
+
+
 def _epn_url(url: str, *, custom_id: str | None = None) -> str | None:
     required = {
         "campid": settings.ebay_epn_campaign_id,
@@ -202,12 +234,24 @@ def _product_payload(listing: Listing, profile: StorefrontProfile, *, detail: bo
         approved=True,
     )
     image_urls = []
+    catalog_reference_image_urls = []
+    actual_image_urls = []
+    is_vine = str(listing.source_type or "").strip().lower() == "amazon_vine"
     for image in images:
-        if image.get("is_reference") or image.get("operator_state") == "rejected":
+        if image.get("operator_state") == "rejected":
             continue
-        url = _public_url(image.get("storage_path"))
-        if url and url not in image_urls:
-            image_urls.append(url)
+        if is_vine:
+            # Vine catalog imagery is downloaded into PosterPro storage. Show
+            # the local files in the reference catalog, never the source URL.
+            url = _local_media_url(image.get("storage_path"))
+            target = catalog_reference_image_urls if image.get("is_reference") else actual_image_urls
+            if url and url not in target:
+                target.append(url)
+        elif not image.get("is_reference"):
+            url = _public_url(image.get("storage_path"))
+            if url and url not in actual_image_urls:
+                actual_image_urls.append(url)
+    image_urls = actual_image_urls + catalog_reference_image_urls
     public_settings = profile.public_settings_json if isinstance(profile.public_settings_json, dict) else {}
     payload = {
         "id": listing.id,
@@ -218,7 +262,9 @@ def _product_payload(listing: Listing, profile: StorefrontProfile, *, detail: bo
         "condition": str(listing.condition or "").strip() or None,
         "category": listing.category_suggestion or listing.category_id,
         "thumbnail_url": image_urls[0] if image_urls else None,
+        "thumbnail_is_catalog_reference": bool(image_urls and image_urls[0] in catalog_reference_image_urls),
         "image_urls": image_urls,
+        "catalog_reference_image_urls": catalog_reference_image_urls,
         "availability": "In stock" if int(listing.quantity or 0) > 0 else "Unavailable",
         "marketplace_links": list(destinations.values()) if public_settings.get("show_marketplace_links", True) else [],
         "store_product_url": f"/store/{profile.slug}/products/{listing.id}",
