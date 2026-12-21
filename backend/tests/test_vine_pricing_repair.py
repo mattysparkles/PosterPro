@@ -159,3 +159,35 @@ def test_repair_preserves_nonpricing_reason_in_compound_worker_message(db_sessio
     repair_verified_vine_price_readiness(db_session, apply=True)
     db_session.refresh(listing)
     assert listing.processing_blocking_reason == "Required marketplace category missing"
+
+
+def test_repair_clears_stale_ebay_default_price_warning_for_valid_etv(db_session):
+    user = User(email="vine-stale-ebay-price@example.com", role="owner", is_admin=True)
+    db_session.add(user); db_session.flush()
+    listing = Listing(
+        user_id=user.id, source_type="amazon_vine", title="ETV priced Vine listing",
+        listing_price=89.99, suggested_price=89.99,
+        source_metadata={"estimated_tax_value": 89.99},
+        marketplace_data={
+            "pricing_analysis": {"provenance": "vine_etv_fallback", "price_source": "vine_estimated_tax_value_fallback"},
+            "marketplace_preflight": {"by_marketplace": {"ebay": {
+                "blockers": [{"code": "EBAY_PRICE_MISSING", "message": "no default price was substituted"}],
+                "blocker_codes": ["EBAY_PRICE_MISSING"],
+                "blocker_messages": ["no default price was substituted"],
+                "top_blocker_code": "EBAY_PRICE_MISSING",
+                "top_blocker_message": "no default price was substituted",
+            }}},
+        },
+    )
+    db_session.add(listing); db_session.commit()
+
+    result = repair_verified_vine_price_readiness(db_session, apply=True)
+    db_session.refresh(listing)
+
+    assert result["price_blocked_after"] == 0
+    ebay = listing.marketplace_data["marketplace_preflight"]["by_marketplace"]["ebay"]
+    assert ebay["blockers"] == []
+    assert ebay["blocker_codes"] == []
+    assert ebay["blocker_messages"] == []
+    assert ebay["top_blocker_code"] is None
+    assert ebay["top_blocker_message"] is None

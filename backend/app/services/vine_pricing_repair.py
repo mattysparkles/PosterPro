@@ -1,9 +1,9 @@
-"""Idempotent source-wide Vine pricing-blocker repair.
+"""Idempotent source-wide Vine pricing and blocker repair.
 
-The operator has explicitly authorized Vine prices as-is for human review.
-This module clears price-only review blockers, never changes a price, never
-approves a listing, and never publishes it. Positive approved asks remain
-mandatory at the final marketplace boundary.
+The operator has explicitly authorized valid current Amazon prices and
+positive Vine ETV as default asking prices. This module assigns those prices,
+clears obsolete price-only blockers, never approves a listing, and never
+publishes it.
 """
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ _PRICE_REVIEW_BLOCKERS = (
     "pricing_provenance_missing",
     "price is missing",
     "price_missing",
+    "set a selling price",
+    "no default price was substituted",
 )
 
 
@@ -207,7 +209,9 @@ def repair_verified_vine_price_readiness(db: Session, *, apply: bool = False, li
                     revised[key] = new
                     cache_changed = row_changed = True
             old_codes = list(revised.get("blocker_codes") or [])
-            new_codes = [code for code in old_codes if not (valid_price and str(code).upper() in {"PRICING_EVIDENCE_MISSING", "PRICING_PROVENANCE_MISSING"})]
+            new_codes = [code for code in old_codes if not (valid_price and str(code).upper() in {
+                "EBAY_PRICE_MISSING", "PRICE_MISSING", "PRICING_EVIDENCE_MISSING", "PRICING_PROVENANCE_MISSING",
+            })]
             if new_codes != old_codes:
                 revised["blocker_codes"] = new_codes
                 cache_changed = row_changed = True
@@ -216,7 +220,9 @@ def repair_verified_vine_price_readiness(db: Session, *, apply: bool = False, li
             if new_messages != old_messages:
                 revised["blocker_messages"] = new_messages
                 cache_changed = row_changed = True
-            if valid_price and (str(revised.get("top_blocker_code") or "").upper() in {"PRICING_EVIDENCE_MISSING", "PRICING_PROVENANCE_MISSING"} or _is_price_blocker(revised.get("top_blocker_message"))):
+            if valid_price and (str(revised.get("top_blocker_code") or "").upper() in {
+                "EBAY_PRICE_MISSING", "PRICE_MISSING", "PRICING_EVIDENCE_MISSING", "PRICING_PROVENANCE_MISSING",
+            } or _is_price_blocker(revised.get("top_blocker_message"))):
                 remaining = next((item for key in ("blockers", "execution_blockers", "preparation_blockers") for item in revised.get(key) or []), None)
                 revised["top_blocker_code"] = remaining.get("code") if isinstance(remaining, dict) else None
                 revised["top_blocker_message"] = (remaining.get("message") or remaining.get("code")) if isinstance(remaining, dict) else (str(remaining) if remaining else None)
