@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import mimetypes
 import re
 import shutil
@@ -1817,6 +1818,7 @@ def _refresh_exact_vine_amazon_prices(db, *, user_id: int | None, limit: int, dr
         Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
         or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%"))),
         or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%"))),
+        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_ebay%"))),
     )
     if user_id is not None:
         query = query.where(Listing.user_id == int(user_id))
@@ -1882,7 +1884,14 @@ def _refresh_exact_vine_amazon_prices(db, *, user_id: int | None, limit: int, dr
             job = db.get(PricingResearchJob, job.id)
             if price is None:
                 job.status = "AUTO_BLOCKED" if int(job.attempt_count or 0) < 3 else "AUTO_FAILED"
-                job.error_detail = "Exact Amazon ASIN page did not expose a valid current product offer. ETV fallback remains available."
+                source_metadata = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
+                etv_record = source_metadata.get("vine_imported_etv") if isinstance(source_metadata.get("vine_imported_etv"), dict) else {}
+                try:
+                    etv = float(source_metadata.get("estimated_tax_value", etv_record.get("amount")) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    etv = 0
+                fallback_detail = "Positive Vine ETV fallback is available." if math.isfinite(etv) and etv > 0 else "No positive Vine ETV fallback is available; an actionable pricing exception remains."
+                job.error_detail = f"Exact Amazon ASIN page did not expose a valid current product offer. {fallback_detail}"
                 result["unavailable"] += 1
             else:
                 retrieved_at = datetime.now(UTC).isoformat()
@@ -1936,6 +1945,7 @@ def recover_vine_pricing_task(self, user_id: int | None = None, limit: int = 5, 
             Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
             or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%"))),
             or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%"))),
+            or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_ebay%"))),
         )
         if user_id is not None:
             query = query.where(Listing.user_id == int(user_id))

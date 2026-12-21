@@ -88,7 +88,7 @@ from app.services.listing_review import (
     sync_listing_review_state,
 )
 from app.services.shipping_profitability_policy import normalize_shipping_policy
-from app.services.listing_specificity import GENERIC_CAPTION_TITLES, classify_listing_reviewability
+from app.services.listing_specificity import GENERIC_CAPTION_TITLES
 from app.services.ai_guard import utc_period
 from app.services.canonical_readiness import canonical_listing_readiness, resolve_authoritative_listing_price, _is_vine_pricing_blocker
 from app.services.marketplace_mutations import SUPPORTED_MARKETS, apply_marketplace_operation
@@ -312,14 +312,6 @@ def _compute_listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] |
     }
     source_metadata = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
     explicitly_approved = bool(source_metadata.get("operator_approved_at"))
-    reviewability = classify_listing_reviewability(
-        title=listing.title,
-        description=listing.description,
-        category=listing.category_suggestion,
-        item_specifics=listing.item_specifics if isinstance(listing.item_specifics, dict) else {},
-        source_metadata=source_metadata,
-        has_images=bool(listing.image_urls or []),
-    )
     # A fresh/last-verified eBay active snapshot is authoritative. An old
     if (not normalized_marketplace or normalized_marketplace == "ebay") and remote_ebay_active_ids is not None and str(listing.ebay_listing_id or "").strip() in remote_ebay_active_ids:
         return "published"

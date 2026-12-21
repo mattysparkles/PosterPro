@@ -81,3 +81,37 @@ def test_vine_pricing_recovery_records_provider_failure_for_bounded_retry(monkey
     assert "503" in job.error_detail
     assert listing.listing_price is None
     assert listing.suggested_price is None
+
+
+def test_archived_ebay_vine_row_is_excluded_from_durable_price_recovery(db_session):
+    from app.workers import tasks
+
+    user = User(email="vine-pricing-archived-ebay@example.com", role="owner", is_admin=True)
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        source_type="amazon_vine",
+        status="draft",
+        title="Archived Vine price row",
+        listing_price=12.0,
+        quantity=1,
+        custom_labels=["amazon_vine", "archived_ebay"],
+        source_metadata={
+            "asin": "B012345678",
+            "amazon_match_asin": "B012345678",
+            "amazon_match_status": "matched",
+            "amazon_product_facts": {"current_price": 35.0, "price_source": "asin_product_offer_widget_v2"},
+            "estimated_tax_value": 30.0,
+        },
+    )
+    db_session.add(listing)
+    db_session.commit()
+
+    result = tasks.recover_vine_pricing_task.apply(args=[user.id, 1, False]).get()
+    db_session.refresh(listing)
+
+    assert result["amazon_refresh"]["eligible"] == 0
+    assert result["active_vine"] == 0
+    assert result["selected"] == 0
+    assert listing.listing_price == 12.0

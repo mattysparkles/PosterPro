@@ -131,6 +131,7 @@ def repair_verified_vine_price_readiness(db: Session, *, apply: bool = False, li
         Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
         or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%"))),
         or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%"))),
+        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_ebay%"))),
     )
     if listing_id is not None:
         query = query.filter(Listing.id == int(listing_id))

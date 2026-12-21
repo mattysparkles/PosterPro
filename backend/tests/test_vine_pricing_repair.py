@@ -191,3 +191,34 @@ def test_repair_clears_stale_ebay_default_price_warning_for_valid_etv(db_session
     assert ebay["blocker_messages"] == []
     assert ebay["top_blocker_code"] is None
     assert ebay["top_blocker_message"] is None
+
+
+def test_archived_ebay_vine_rows_are_excluded_from_price_repair(db_session):
+    user = User(email="vine-price-archive-ebay@example.com", role="owner", is_admin=True)
+    db_session.add(user); db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        source_type="amazon_vine",
+        title="Archived Vine row",
+        listing_price=12.0,
+        suggested_price=12.0,
+        custom_labels=["amazon_vine", "archived_ebay"],
+        source_metadata={
+            "asin": "B012345678",
+            "amazon_match_asin": "B012345678",
+            "amazon_match_status": "matched",
+            "amazon_price_retrieved_at": "2026-12-21T12:00:00+00:00",
+            "amazon_product_facts": {"current_price": 35.0, "price_source": "asin_product_offer_widget_v2"},
+            "estimated_tax_value": 30.0,
+        },
+        marketplace_data={"pricing_analysis": {"provenance": "legacy_unverified"}},
+    )
+    db_session.add(listing); db_session.commit()
+
+    result = repair_verified_vine_price_readiness(db_session, apply=True)
+    db_session.refresh(listing)
+
+    assert result["vine_records_scanned"] == 0
+    assert result["changed_records"] == 0
+    assert listing.listing_price == 12.0
+    assert listing.marketplace_data["pricing_analysis"]["provenance"] == "legacy_unverified"

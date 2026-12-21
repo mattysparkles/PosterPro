@@ -958,6 +958,27 @@ def test_listing_bucket_is_pure_without_request_scoped_db_or_user():
     }
 
 
+def test_listing_bucket_reuses_canonical_result_without_reclassifying_reviewability(monkeypatch):
+    from app.services import listing_specificity
+
+    def unexpected_reclassification(**kwargs):
+        raise AssertionError("summary bucket must not repeat listing specificity work")
+
+    monkeypatch.setattr(listing_specificity, "classify_listing_reviewability", unexpected_reclassification)
+    listing = Listing(
+        user_id=2,
+        status=ListingStatus.draft,
+        title="Verified item title",
+        description="A product description with enough detail for human review.",
+        quantity=1,
+        image_urls=["/media/item.jpg"],
+        marketplace_data={},
+        source_metadata={},
+    )
+
+    assert _compute_listing_bucket(listing, canonical={"queue": "NEEDS_REVIEW"}) == "review"
+
+
 def test_verified_active_ebay_identity_wins_over_prior_sold_inventory_state():
     listing = Listing(
         user_id=2,
