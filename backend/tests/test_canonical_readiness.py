@@ -40,6 +40,53 @@ def test_legacy_photo_blocker_does_not_poison_canonical_seo_or_bulk_readiness():
     assert "Photos missing" not in seo_blockers
 
 
+def test_canonical_readiness_reuses_precomputed_shipping_profile(db_session, monkeypatch):
+    from app.services import canonical_readiness as readiness_service
+    from app.services.listing_review import derive_shipping_profile, shipping_policy_for_user
+
+    user = User(email="readiness-precomputed-shipping@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        user=user,
+        status=ListingStatus.draft,
+        source_type="amazon_vine",
+        title="Acme stainless steel kitchen organizer model KX204",
+        description="Stainless steel organizer with a stable base and removable storage tray for kitchen tools.",
+        listing_price=24.99,
+        condition="New",
+        category_suggestion="Home > Kitchen Storage",
+        shipping_profile={"shipping_charge_mode": "calculated", "package_weight": 2.0},
+        condition_data={"condition_bucket": "new"},
+    )
+    db_session.add(listing)
+    db_session.flush()
+    expected = readiness_service.canonical_listing_readiness(listing)
+    precomputed = derive_shipping_profile(
+        listing={
+            "title": listing.title,
+            "description": listing.canonical_description or listing.description,
+            "category": listing.category_suggestion,
+            "category_suggestion": listing.category_suggestion,
+            "listing_price": listing.listing_price,
+            "suggested_price": listing.suggested_price,
+            "buy_it_now_price": listing.buy_it_now_price,
+            "ebay_shipping_policy_settings": user.settings_json.get("ebay_marketplace_policy_settings") if isinstance(user.settings_json, dict) else None,
+        },
+        item_specifics=listing.item_specifics,
+        existing=listing.shipping_profile,
+        policy=shipping_policy_for_user(user),
+    )
+
+    def unexpected_rederive(*args, **kwargs):
+        raise AssertionError("canonical readiness should reuse the normalized card shipping profile")
+
+    monkeypatch.setattr(readiness_service, "derive_shipping_profile", unexpected_rederive)
+    actual = readiness_service.canonical_listing_readiness(listing, shipping_profile=precomputed)
+    assert actual == expected
+
+
 def test_legacy_ebay_image_submission_gate_keeps_vine_out_of_ready_for_approval(db_session):
     user = User(email="readiness-vine-ebay-image-gate@example.com")
     db_session.add(user)

@@ -1076,7 +1076,13 @@ def _safe_marketplace_response(value):
 def _serialize_listing_summary(listing: Listing) -> dict:
     sync_listing_review_state(listing=listing)
     base = ListingResponse.model_validate(listing).model_dump()
-    base["canonical_readiness"] = canonical_listing_readiness(listing)
+    # Review-state sync has already derived the exact current shipping profile
+    # from this listing and its owner policy. Reuse it in canonical readiness
+    # rather than deriving the same profile a second time for every card.
+    base["canonical_readiness"] = canonical_listing_readiness(
+        listing,
+        shipping_profile=listing.shipping_profile if isinstance(listing.shipping_profile, dict) else None,
+    )
     base["queue_bucket"] = _listing_bucket(listing, canonical=base["canonical_readiness"])
     canonical = base["canonical_readiness"] if isinstance(base["canonical_readiness"], dict) else {}
     base["needs_review"] = canonical.get("queue") == "NEEDS_REVIEW"

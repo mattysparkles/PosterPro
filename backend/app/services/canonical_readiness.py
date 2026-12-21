@@ -409,7 +409,12 @@ def hydrate_authoritative_listing_price(listing: Any) -> bool:
     return True
 
 
-def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None) -> dict[str, Any]:
+def canonical_listing_readiness(
+    listing: Any,
+    *,
+    marketplace: str | None = None,
+    shipping_profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Combine processing, content, and destination readiness without hiding blockers."""
     source_type_value = str(getattr(listing, "source_type", None) or "").strip().lower()
     is_amazon_vine = is_verified_amazon_vine_source(listing=listing)
@@ -483,6 +488,14 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
         target: _product_preflight_pass(preflight_rows.get(target), listing, target)
         for target in target_markets
     }
+    # Build each detailed destination diagnostic once. The old response
+    # projection called this expensive payload-fingerprint check separately
+    # for status, message, and blockers, rebuilding the same marketplace
+    # payload three times per destination on every Listings card.
+    destination_diagnostics = {
+        target: _destination_preflight_diagnostics(preflight_rows.get(target), listing, target)
+        for target in target_markets
+    }
     product_preflight_ready = any(product_validated_destinations.values())
     selected_product_preflight_ready = (
         product_validated_destinations.get(str(marketplace).strip().lower(), False)
@@ -493,7 +506,7 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
     stored_profile = getattr(listing, "shipping_profile", None)
     existing_profile = {**marketplace_shipping, **(stored_profile if isinstance(stored_profile, dict) else {})}
     owner = getattr(listing, "user", None)
-    usable_shipping_profile = derive_shipping_profile(
+    usable_shipping_profile = shipping_profile if isinstance(shipping_profile, dict) else derive_shipping_profile(
         listing=listing_for_shipping,
         item_specifics=getattr(listing, "item_specifics", None),
         existing=existing_profile,
@@ -1692,12 +1705,12 @@ def canonical_listing_readiness(listing: Any, *, marketplace: str | None = None)
         "execution_refresh_required_destinations": [target for target, is_fresh in execution_fresh_destinations.items() if not is_fresh and product_validated_destinations.get(target)],
         "destination_readiness": {
             target: {
-                "status": _destination_preflight_diagnostics(preflight_rows.get(target), listing, target)["status"],
+                "status": destination_diagnostics[target]["status"],
                 "reviewable": bool(product_validated_destinations.get(target)),
                 "execution_refresh_required": bool(product_validated_destinations.get(target) and not execution_fresh_destinations.get(target)),
-                "message": _destination_preflight_diagnostics(preflight_rows.get(target), listing, target).get("message"),
+                "message": destination_diagnostics[target].get("message"),
                 **destination_states.get(target, {}),
-                "blockers": _destination_preflight_diagnostics(preflight_rows.get(target), listing, target)["blockers"],
+                "blockers": destination_diagnostics[target]["blockers"],
                 "last_checked_at": (preflight_rows.get(target) or {}).get("last_checked_at"),
             }
             for target in target_markets
