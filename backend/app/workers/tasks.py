@@ -1805,13 +1805,115 @@ def research_google_intake_pricing_task(self, limit: int = 5, dry_run: bool = Fa
         db.close()
 
 
-@celery_app.task(name="recover_vine_pricing", bind=True, max_retries=None)
-def recover_vine_pricing_task(self, user_id: int | None = None, limit: int = 5, dry_run: bool = False) -> dict[str, Any]:
-    """Durably gather bounded, read-only pricing evidence for active Vine rows.
+def _refresh_exact_vine_amazon_prices(db, *, user_id: int | None, limit: int, dry_run: bool, listing_id: int | None = None) -> dict[str, int]:
+    """Refresh stale exact-ASIN offers through the existing Amazon page provider."""
+    from app.models.models import PricingResearchJob
+    from app.services.amazon_media import AmazonProductMediaProvider
+    from app.services.vine_import_service import _clean_amazon_facts, _positive_price
 
-    Browse results are active asking prices, never sold evidence. This task
-    persists the analysis and its status for review, but never changes either
-    listing_price or suggested_price and never approves/publishes a listing.
+    now = datetime.now(UTC).replace(tzinfo=None)
+    query = select(Listing).where(
+        Listing.source_type == "amazon_vine", Listing.sold_at.is_(None), Listing.quantity > 0,
+        Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
+        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%"))),
+        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%"))),
+    )
+    if user_id is not None:
+        query = query.where(Listing.user_id == int(user_id))
+    if listing_id is not None:
+        query = query.where(Listing.id == int(listing_id))
+    rows = db.execute(query.order_by(Listing.updated_at.asc(), Listing.id.asc()).limit(1200).with_for_update(skip_locked=True)).scalars().all()
+    candidate_ids = [int(row.id) for row in rows]
+    jobs = db.execute(
+        select(PricingResearchJob)
+        .where(PricingResearchJob.listing_id.in_(candidate_ids or [-1]), PricingResearchJob.status.like("AUTO_%"))
+        .order_by(PricingResearchJob.updated_at.desc(), PricingResearchJob.id.desc())
+    ).scalars().all()
+    latest: dict[int, PricingResearchJob] = {}
+    for job in jobs:
+        latest.setdefault(int(job.listing_id), job)
+    result = {"eligible": 0, "refreshed": 0, "unavailable": 0, "retry_wait": 0, "selected": 0}
+    selected = 0
+    for listing in rows:
+        if selected >= limit:
+            break
+        source = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
+        market = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
+        analysis = market.get("pricing_analysis") if isinstance(market.get("pricing_analysis"), dict) else {}
+        recovery = source.get("recovery") if isinstance(source.get("recovery"), dict) else {}
+        field_provenance = recovery.get("field_provenance") if isinstance(recovery.get("field_provenance"), dict) else {}
+        manual = bool({"listing_price", "price"} & set(recovery.get("operator_locked_fields") or []) or str(field_provenance.get("listing_price") or "").lower() in {"human_operator", "operator", "manual"} or str(analysis.get("provenance") or "").lower() in {"manual", "operator", "operator_override", "operator_manual", "operator_set"} or market.get("manual_price_override") or source.get("operator_approved_price_at") or source.get("operator_price_set_at"))
+        asin = str(source.get("asin") or "").strip().upper()
+        matched = str(source.get("amazon_match_asin") or "").strip().upper()
+        if manual or not asin or (matched and matched != asin):
+            continue
+        try:
+            retrieved = datetime.fromisoformat(str(source.get("amazon_price_retrieved_at") or "").replace("Z", "+00:00"))
+            if retrieved.tzinfo:
+                retrieved = retrieved.astimezone(UTC).replace(tzinfo=None)
+            if (now - retrieved).total_seconds() < 86400:
+                continue
+        except (TypeError, ValueError):
+            pass
+        result["eligible"] += 1
+        prior = latest.get(int(listing.id))
+        if prior:
+            age = (now - (prior.updated_at.replace(tzinfo=None) if prior.updated_at and prior.updated_at.tzinfo else prior.updated_at or now)).total_seconds()
+            if prior.status in {"AUTO_PROCESSING", "AUTO_QUEUED"} and age < 1800:
+                result["retry_wait"] += 1
+                continue
+            if prior.status in {"AUTO_BLOCKED", "AUTO_FAILED"} and (int(prior.attempt_count or 0) >= 3 or age < min(6 * 3600, 300 * (2 ** max(0, int(prior.attempt_count or 0))))):
+                result["retry_wait"] += 1
+                continue
+        result["selected"] += 1
+        selected += 1
+        if dry_run:
+            continue
+        job = prior or PricingResearchJob(user_id=int(listing.user_id), listing_id=int(listing.id), status="AUTO_QUEUED", attempt_count=0)
+        job.status = "AUTO_PROCESSING"
+        job.attempt_count = int(job.attempt_count or 0) + 1
+        job.error_detail = None
+        db.add(job)
+        db.commit()
+        try:
+            raw = AmazonProductMediaProvider(db, owner_user_id=int(listing.user_id)).fetch_product_page_facts(asin, title_hint=str(listing.title or ""))
+            facts = _clean_amazon_facts(raw)
+            price = _positive_price(facts.get("current_price")) if facts.get("price_source") == "asin_product_offer_widget_v2" else None
+            job = db.get(PricingResearchJob, job.id)
+            if price is None:
+                job.status = "AUTO_BLOCKED" if int(job.attempt_count or 0) < 3 else "AUTO_FAILED"
+                job.error_detail = "Exact Amazon ASIN page did not expose a valid current product offer. ETV fallback remains available."
+                result["unavailable"] += 1
+            else:
+                retrieved_at = datetime.now(UTC).isoformat()
+                source = {**source, "asin": asin, "amazon_match_asin": asin, "amazon_match_status": "matched", "amazon_product_facts": {**(source.get("amazon_product_facts") if isinstance(source.get("amazon_product_facts"), dict) else {}), **facts}, "amazon_price_retrieved_at": retrieved_at}
+                analysis = {**analysis, "listing_price": price, "current_price": price, "amazon_current_price": price, "price_source": "Amazon current offer", "provenance": "amazon_current_price", "needs_price_research": False, "price_retrieved_at": retrieved_at}
+                listing.source_metadata = source
+                listing.listing_price = listing.suggested_price = listing.buy_it_now_price = price
+                listing.marketplace_data = {**market, "pricing_analysis": analysis}
+                job.status = "AUTO_COMPLETED"
+                result["refreshed"] += 1
+            db.add_all([listing, job])
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            job = db.get(PricingResearchJob, job.id)
+            if job:
+                job.status = "AUTO_BLOCKED" if int(job.attempt_count or 0) < 3 else "AUTO_FAILED"
+                job.error_detail = str(exc)[:1000]
+                db.add(job)
+                db.commit()
+            result["unavailable"] += 1
+    return result
+
+
+@celery_app.task(name="recover_vine_pricing", bind=True, max_retries=None)
+def recover_vine_pricing_task(self, user_id: int | None = None, limit: int = 5, dry_run: bool = False, listing_id: int | None = None) -> dict[str, Any]:
+    """Refresh exact-ASIN offers, apply ETV fallback, then research true gaps.
+
+    This durable task preserves manual prices and never approves or publishes a
+    listing. External asking/comparable evidence remains separate from the
+    source-based asking price.
     """
     from app.models.models import PricingResearchJob
 
@@ -1819,6 +1921,14 @@ def recover_vine_pricing_task(self, user_id: int | None = None, limit: int = 5, 
     now = datetime.now(UTC).replace(tzinfo=None)
     max_items = max(1, min(int(limit), 10))
     try:
+        amazon_refresh = _refresh_exact_vine_amazon_prices(
+            db, user_id=user_id, limit=max_items, dry_run=dry_run, listing_id=listing_id,
+        )
+        # The durable recovery task first applies the owner-approved Amazon/ETV
+        # default hierarchy. Research is reserved for listings with no valid
+        # accepted source price, and this path never approves or publishes.
+        from app.services.vine_pricing_repair import repair_verified_vine_price_readiness
+        price_repair = repair_verified_vine_price_readiness(db, apply=not dry_run, listing_id=listing_id)
         query = select(Listing).where(
             Listing.source_type == "amazon_vine",
             Listing.sold_at.is_(None),
@@ -1829,6 +1939,8 @@ def recover_vine_pricing_task(self, user_id: int | None = None, limit: int = 5, 
         )
         if user_id is not None:
             query = query.where(Listing.user_id == int(user_id))
+        if listing_id is not None:
+            query = query.where(Listing.id == int(listing_id))
         candidates = db.execute(query.order_by(Listing.updated_at.asc(), Listing.id.asc()).limit(1200).with_for_update(skip_locked=True)).scalars().all()
         latest_jobs: dict[int, PricingResearchJob] = {}
         jobs = db.execute(
@@ -1844,6 +1956,10 @@ def recover_vine_pricing_task(self, user_id: int | None = None, limit: int = 5, 
         for listing in candidates:
             marketplace = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
             analysis = marketplace.get("pricing_analysis") if isinstance(marketplace.get("pricing_analysis"), dict) else {}
+            from app.services.canonical_readiness import resolve_authoritative_listing_price
+            if resolve_authoritative_listing_price(listing) is not None:
+                counts["already_current"] += 1
+                continue
             researched = analysis.get("external_research_date")
             try:
                 researched_at = datetime.fromisoformat(str(researched).replace("Z", "+00:00")) if researched else None
@@ -1893,10 +2009,10 @@ def recover_vine_pricing_task(self, user_id: int | None = None, limit: int = 5, 
             if len(selected) >= max_items:
                 break
         if dry_run:
-            return {"status": "dry_run", **counts, "selected": len(selected), "listing_ids": [row.id for row, _ in selected]}
+            return {"status": "dry_run", "amazon_refresh": amazon_refresh, "price_repair": price_repair, **counts, "selected": len(selected), "listing_ids": [row.id for row, _ in selected]}
         db.commit()
 
-        result: dict[str, Any] = {"status": "complete", **counts, "selected": len(selected), "researched": 0, "blocked": 0, "failed": 0, "items": []}
+        result: dict[str, Any] = {"status": "complete", "amazon_refresh": amazon_refresh, "price_repair": price_repair, **counts, "selected": len(selected), "researched": 0, "blocked": 0, "failed": 0, "items": []}
         for listing, job in selected:
             job.status = "AUTO_PROCESSING"
             job.attempt_count = int(job.attempt_count or 0) + 1

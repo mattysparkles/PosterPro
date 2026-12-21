@@ -40,6 +40,7 @@ import {
   savePublishListingChanges,
   toggleAutonomousMode,
   updateListing,
+  refreshVineListingPrice,
   recordManualSale,
   confirmFacebookRemoteAbsence,
   resolveListingCategory,
@@ -269,6 +270,7 @@ export default function ListingWorkspacePage() {
   const { autonomousConfig, reload: reloadDashboard } = useDashboardData(user?.id);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [refreshingVinePrice, setRefreshingVinePrice] = useState(false);
   const [updateFeedback, setUpdateFeedback] = useState(null);
   const [generating, setGenerating] = useState(false);
   const [revisionFields, setRevisionFields] = useState([]);
@@ -872,6 +874,20 @@ export default function ListingWorkspacePage() {
       },
       needs_review: workflow.review_before_publish ? true : form.needs_review,
     };
+  };
+
+  const refreshVinePrice = async () => {
+    if (!listing?.id) return;
+    setRefreshingVinePrice(true);
+    try {
+      const result = await refreshVineListingPrice(listing.id);
+      toast.success("Amazon price refresh queued. PosterPro will use its current exact-ASIN offer, or positive Vine ETV if unavailable.");
+      setUpdateFeedback(result?.message || "Price refresh queued.");
+    } catch (error) {
+      toast.error(error?.message || "Could not queue the Vine price refresh.");
+    } finally {
+      setRefreshingVinePrice(false);
+    }
   };
 
   const saveListing = async (nextStatus) => {
@@ -1484,9 +1500,13 @@ export default function ListingWorkspacePage() {
               <div className="space-y-2">
                 <label className="text-sm font-medium text-[#101828]">Listing price</label>
                 <Input id="listing-price-field" type="number" min="0.01" step="0.01" value={form.listing_price} onChange={(event) => setForm((current) => ({ ...current, listing_price: event.target.value }))} />
+                {form.source_type === "amazon_vine" && Number(form.listing_price) > 0 ? <p className="text-xs leading-5 text-[#475467]">
+                  Price source: {({ amazon_current_price: "Amazon current price", vine_etv_fallback: "Vine ETV fallback", vine_import_listing_price: "Vine source price", operator_override: "Manually set", operator_manual: "Manually set", manual: "Manually set", operator: "Manually set" })[listing?.marketplace_data?.pricing_analysis?.provenance] || "Saved listing price"}
+                  {listing?.marketplace_data?.pricing_analysis?.price_retrieved_at ? ` · checked ${new Date(listing.marketplace_data.pricing_analysis.price_retrieved_at).toLocaleString()}` : ""}
+                </p> : null}
                 {form.source_type === "amazon_vine" && !(Number(form.listing_price) > 0) ? <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
-                  <p>Price is not required to enter Ready for Approval, but a positive selling price is required before publication.</p>
-                  <Button type="button" size="sm" className="mt-2" onClick={() => { const field = document.getElementById("listing-price-field"); field?.scrollIntoView({ behavior: "smooth", block: "center" }); field?.focus(); }}>Set price</Button>
+                  <p>No valid Amazon offer or positive Vine ETV is saved yet. PosterPro is checking source pricing; you can also enter an operator price.</p>
+                  <Button type="button" size="sm" className="mt-2" onClick={refreshVinePrice} disabled={refreshingVinePrice}>{refreshingVinePrice ? "Queueing…" : "Refresh Amazon price"}</Button>
                 </div> : null}
               </div>
               <div className="space-y-2">
@@ -1499,9 +1519,9 @@ export default function ListingWorkspacePage() {
                 <p className="text-xs leading-5 text-[#667085]">Amazon’s reported tax value; it is not the amount paid to acquire the item.</p>
               </div> : null}
               {form.source_type === "amazon_vine" ? <div className="space-y-2">
-                <label className="text-sm font-medium text-[#101828]">Amazon offer price reference</label>
-                <Input type="text" readOnly value={listing?.source_metadata?.amazon_product_facts?.current_price == null ? "Not provided" : `$${Number(listing.source_metadata.amazon_product_facts.current_price).toFixed(2)} — reference only`} aria-label="Amazon offer price reference" />
-                <p className="text-xs leading-5 text-[#667085]">Stored source evidence is preserved here; it does not overwrite the listing price.</p>
+                <label className="text-sm font-medium text-[#101828]">Amazon current offer evidence</label>
+                <Input type="text" readOnly value={listing?.source_metadata?.amazon_product_facts?.current_price == null ? "Not provided" : `$${Number(listing.source_metadata.amazon_product_facts.current_price).toFixed(2)}`} aria-label="Amazon current offer evidence" />
+                <p className="text-xs leading-5 text-[#667085]">An exact, current Amazon offer becomes the default asking price unless you set an operator price.</p>
               </div> : null}
               <div className="space-y-2">
                 <label className="text-sm font-medium text-[#101828]">Acquisition cost</label>

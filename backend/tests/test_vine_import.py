@@ -2250,11 +2250,12 @@ def test_vine_draft_uses_amazon_facts_for_category_price_shipping_and_rewritten_
     listing = db_session.get(Listing, item.listing_id)
     assert listing is not None
     assert listing.category_suggestion.endswith("Pool Pumps")
-    assert listing.listing_price is None
-    assert listing.suggested_price is None
+    assert listing.listing_price == 8.99
+    assert listing.suggested_price == 8.99
     assert listing.marketplace_data["pricing_analysis"]["reference_market_price"] == 8.99
-    assert listing.marketplace_data["pricing_analysis"]["needs_price_research"] is True
-    assert listing.marketplace_data["shipping"]["shipping_setup_required"] is True
+    assert listing.marketplace_data["pricing_analysis"]["needs_price_research"] is False
+    assert listing.marketplace_data["shipping"]["buyer_pays_shipping"] is True
+    assert listing.marketplace_data["shipping"]["pricing_rule"] == "buyer_pays_under_25"
     assert "Original Amazon copy" not in (listing.description or "")
     assert listing.source_metadata["amazon_product_facts"]["current_price"] == 8.99
 
@@ -2324,9 +2325,10 @@ def test_vine_draft_uses_seller_paid_shipping_at_ten_or_more(monkeypatch, db_ses
     service.create_listing_drafts(db_session, batch=batch, item_ids=[item.id], allow_drafts_without_media=True)
     listing = db_session.get(Listing, item.listing_id)
     assert listing is not None
-    assert listing.listing_price is None
+    assert listing.listing_price == 10.00
     assert listing.marketplace_data["pricing_analysis"]["reference_market_price"] == 10.00
-    assert listing.marketplace_data["shipping"]["shipping_setup_required"] is True
+    assert listing.marketplace_data["shipping"]["buyer_pays_shipping"] is True
+    assert listing.marketplace_data["shipping"]["pricing_rule"] == "buyer_pays_under_25"
 
 
 def test_vine_shipping_price_rule_keeps_both_verified_ebay_tiers():
@@ -2346,7 +2348,7 @@ def test_vine_shipping_price_rule_keeps_both_verified_ebay_tiers():
     assert threshold["shipping"]["package_weight"] is None
 
 
-def test_vine_category_and_pricing_policy_uses_product_facts_without_etv():
+def test_vine_category_and_pricing_policy_uses_amazon_offer_when_available():
     service = VineImportService()
     pool_pump = VineImportItem(
         product_name="Pool Booster Pump Compatible With Pools",
@@ -2360,19 +2362,19 @@ def test_vine_category_and_pricing_policy_uses_product_facts_without_etv():
     pricing = service._pricing_from_amazon(pool_pump, amazon_facts={"current_price": 8.99, "price_source": "asin_product_offer_widget_v2"})
     assert category.endswith("Pool Pumps")
     assert source == "keyword_rules"
-    assert pricing["listing_price"] is None
+    assert pricing["listing_price"] == 8.99
     assert pricing["reference_market_price"] == 8.99
-    assert pricing["price_source"] == "needs_price_research"
+    assert pricing["price_source"] == "Amazon current offer"
 
 
-def test_vine_etv_is_reference_only_and_never_becomes_selling_price():
+def test_positive_vine_etv_is_default_when_amazon_offer_is_unavailable():
     item = VineImportItem(product_name="Unmatched product", estimated_tax_value=24.99)
     pricing = VineImportService()._pricing_from_amazon(item, amazon_facts={})
-    assert pricing["listing_price"] is None
+    assert pricing["listing_price"] == 24.99
     assert pricing["quick_sale_price"] is None
     assert pricing["vine_etv_reference"] == 24.99
-    assert pricing["provenance"] == "unknown"
-    assert pricing["needs_price_research"] is True
+    assert pricing["provenance"] == "vine_etv_fallback"
+    assert pricing["needs_price_research"] is False
 
 
 def test_vine_category_resolver_rejects_amazon_policy_breadcrumbs():
@@ -2461,10 +2463,26 @@ def test_shared_shipping_policy_charges_buyer_below_twenty_five_dollars():
 def test_vine_pricing_prefers_current_amazon_price_over_etv():
     item = VineImportItem(product_name="Example", estimated_tax_value=46.82, asin="B000000000", amazon_match_asin="B000000000", amazon_match_status="matched")
     pricing = VineImportService()._pricing_from_amazon(item, amazon_facts={"current_price": 41.0, "price_source": "asin_product_offer_widget_v2"})
-    assert pricing["listing_price"] is None
+    assert pricing["listing_price"] == 41.0
     assert pricing["reference_market_price"] == 41.0
     assert pricing["vine_etv_reference"] == 46.82
-    assert pricing["price_source"] == "needs_price_research"
+    assert pricing["price_source"] == "Amazon current offer"
+
+
+def test_vine_rejects_zero_etv_and_mismatched_amazon_offer():
+    service = VineImportService()
+    item = VineImportItem(product_name="Example", estimated_tax_value=0, asin="B000000001", amazon_match_asin="B000000002", amazon_match_status="mismatch")
+    pricing = service._pricing_from_amazon(item, amazon_facts={"current_price": 41, "price_source": "asin_product_offer_widget_v2"})
+    assert pricing["listing_price"] is None
+    assert pricing["needs_price_research"] is True
+
+
+def test_vine_uses_positive_etv_after_mismatched_or_missing_amazon_offer():
+    service = VineImportService()
+    item = VineImportItem(product_name="Example", estimated_tax_value=17.25, asin="B000000001", amazon_match_asin="B000000002", amazon_match_status="mismatch")
+    pricing = service._pricing_from_amazon(item, amazon_facts={"current_price": 41, "price_source": "asin_product_offer_widget_v2"})
+    assert pricing["listing_price"] == 17.25
+    assert pricing["provenance"] == "vine_etv_fallback"
 
 
 def test_vine_normalized_facts_detects_substantive_evidence():
@@ -3399,7 +3417,7 @@ def test_synthetic_new_vine_batch_is_quality_ready_on_first_pass(db_session, mon
     missing = next(listing for listing in listings if not listing.image_urls)
     assert missing.processing_state == "needs_attention" and missing.needs_review is False
     priced = next(listing for listing in listings if listing.title == "RV Organizer")
-    assert priced.listing_price is None  # current Amazon retail offer remains a reference only
+    assert priced.listing_price == 12.50  # exact matched Amazon offer is the default asking price
     assert priced.marketplace_data["pricing_analysis"]["reference_market_price"] == 12.50
     pool = next(listing for listing in listings if listing.title == "Portable Pool Pump")
     assert "Pool" in (pool.category_suggestion or "")
@@ -3694,7 +3712,8 @@ def test_vine_update_preserves_durable_facts_when_discovery_is_empty(db_session,
     VineImportService().create_listing_drafts(db_session, batch=batch, item_ids=[item.id], fetch_media_first=False, allow_drafts_without_media=True)
     refreshed = db_session.get(Listing, listing.id)
     assert refreshed.source_metadata["amazon_product_facts"]["brand"] == "Evidence Co"
-    assert refreshed.listing_price == 12.5
+    assert refreshed.listing_price == 45
+    assert refreshed.marketplace_data["pricing_analysis"]["provenance"] == "vine_etv_fallback"
     assert "Evidence Co" in (refreshed.description or "")
     from app.services.marketplace_preflight import MarketplacePreflightService
     service = MarketplacePreflightService()
@@ -3855,9 +3874,9 @@ def test_vine_finalization_preserves_prior_non_etv_price_when_amazon_fetch_is_em
 
     assert result["results"][0]["blockers"] == []
     assert listing.processing_state == "complete" and listing.needs_review is True
-    assert listing.listing_price == 12.5
+    assert listing.listing_price == 45.0
     pricing = listing.marketplace_data["pricing_analysis"]
-    assert pricing["provenance"] == "durable_prior_listing_price_unverified"
+    assert pricing["provenance"] == "vine_etv_fallback"
     assert pricing["amazon_current_price"] is None
     assert listing.source_metadata["amazon_price_history"][-1]["value"] == 12.5
 

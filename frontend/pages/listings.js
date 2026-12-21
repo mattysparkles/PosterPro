@@ -646,6 +646,9 @@ export default function ListingsPage() {
     // Keep the catalog transport compact; the full editor record is fetched
     // only after an operator opens a specific listing.
     listingSummaryOnly: true,
+    // Portfolio price/shipping aggregates scan the full filter population;
+    // omit them from interactive page/sort requests so cards appear promptly.
+    listingIncludeAggregates: false,
   });
   const [selectedIds, setSelectedIds] = useState([]);
   const [selectedRecords, setSelectedRecords] = useState({});
@@ -2614,14 +2617,18 @@ export default function ListingsPage() {
           {listingError ? <SectionPanel tone="danger" title="Catalog could not load" action={<Button size="sm" variant="outline" onClick={() => reload()}>Retry catalog</Button>}><p className="text-sm">{listingError}</p></SectionPanel> : null}
           <SectionPanel title={`${activeTabLabel} · page ${listingPagination.page} of ${listingPagination.total_pages}`} description="Select listings for approval or publishing, or open one to review its marketplace preview, photos, details, and readiness.">
             <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[10px] border border-[#dbeafe] bg-[#f8fbff] px-3 py-2.5">
-              <p className="text-sm font-semibold text-[#123a63]">
-                {aggregatePopulationCount.toLocaleString()} {aggregatePopulationCount === 1 ? 'listing' : 'listings'} totaling {formatAggregateListingValue(listingPagination.aggregate_value)} <span className="font-normal text-[#475467]">• {averagePriceLabel} {formatAggregateListingValue(listingPagination.average_value)} ({aggregatePricedCount.toLocaleString()} of {aggregatePopulationCount.toLocaleString()} priced)</span>
-              </p>
+              {listingPagination.financial_summary_available === false ? (
+                <p className="text-sm font-semibold text-[#123a63]">{aggregatePopulationCount.toLocaleString()} listings in this view. Financial rollups are omitted while browsing to keep page changes responsive.</p>
+              ) : (
+                <p className="text-sm font-semibold text-[#123a63]">
+                  {aggregatePopulationCount.toLocaleString()} {aggregatePopulationCount === 1 ? 'listing' : 'listings'} totaling {formatAggregateListingValue(listingPagination.aggregate_value)} <span className="font-normal text-[#475467]">• {averagePriceLabel} {formatAggregateListingValue(listingPagination.average_value)} ({aggregatePricedCount.toLocaleString()} of {aggregatePopulationCount.toLocaleString()} priced)</span>
+                </p>
+              )}
               <Button size="sm" variant="outline" onClick={() => reload()} className="ml-auto">Reload Catalog</Button>
-              <p className="w-full text-xs text-[#475467]">
+              {listingPagination.financial_summary_available !== false ? <p className="w-full text-xs text-[#475467]">
                 Estimated operator shipping cost {formatCompactRange(listingPagination.shipping_min_total, listingPagination.shipping_max_total)} · Expected sold-item fees {formatCompactRange(listingPagination.expected_sold_fee_min_total, listingPagination.expected_sold_fee_max_total)} · Net before shipping {formatAggregateListingValue(listingPagination.net_before_shipping_total)} · Net range {formatCompactRange(listingPagination.net_after_shipping_min_total, listingPagination.net_after_shipping_max_total)}
-              </p>
-              {aggregateMissingPriceCount > 0 ? <p role="alert" className="text-xs font-semibold text-[#b42318]">{activeTabSet.has('review') ? 'Data integrity alert: ' : ''}{aggregateMissingPriceCount.toLocaleString()} listings missing a valid price</p> : null}
+              </p> : null}
+              {listingPagination.financial_summary_available !== false && aggregateMissingPriceCount > 0 ? <p role="alert" className="text-xs font-semibold text-[#b42318]">{activeTabSet.has('review') ? 'Data integrity alert: ' : ''}{aggregateMissingPriceCount.toLocaleString()} listings missing a valid price</p> : null}
               {selectedAggregate.loading ? <p className="w-full text-xs font-semibold text-[#2563eb]">Selected: {selectedIds.length} listings · Calculating saved prices…</p> : null}
               {!selectedAggregate.loading && !selectedAggregate.data && selectedIds.length ? <p className="w-full text-xs font-semibold text-amber-800">Selected: {selectedIds.length} listings · Could not load the saved financial summary. Prices were not changed.</p> : null}
               {!selectedAggregate.loading && selectedAggregate.data ? <div className="w-full text-xs font-semibold text-[#2563eb]">

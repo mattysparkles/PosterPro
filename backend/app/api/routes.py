@@ -295,7 +295,7 @@ def _vine_image_enrichment_warning(entry: dict | None, listing: Listing) -> bool
     return 'no usable amazon/product image' in text
 
 
-def _compute_listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] | None = None, marketplace: str | None = None) -> str:
+def _compute_listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] | None = None, marketplace: str | None = None, canonical: dict | None = None) -> str:
     normalized_marketplace = str(marketplace or "").strip().lower()
     # This pure classifier has no request/session context. Routes that need the
     # verified source cohort must pass it explicitly; silently looking up
@@ -378,7 +378,7 @@ def _compute_listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] |
         return "failed"
     # The canonical service is the sole review/ready contract. Persisted flags
     # are hints only; they cannot bypass a fresh destination preflight.
-    canonical = canonical_listing_readiness(listing, marketplace=normalized_marketplace or None)
+    canonical = canonical if isinstance(canonical, dict) else canonical_listing_readiness(listing, marketplace=normalized_marketplace or None)
     canonical_queue = str(canonical.get("queue") or "").upper()
     if canonical_queue == "NEEDS_ATTENTION":
         return "needs_attention"
@@ -396,11 +396,11 @@ def _compute_listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] |
 _LISTING_BUCKET_CACHE: dict[int, tuple[tuple, str]] = {}
 
 
-def _listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] | None = None, marketplace: str | None = None) -> str:
+def _listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] | None = None, marketplace: str | None = None, canonical: dict | None = None) -> str:
     updated_at = getattr(listing, "updated_at", None)
     listing_id = getattr(listing, "id", None)
     if updated_at is None or not listing_id:
-        return _compute_listing_bucket(listing, remote_ebay_active_ids, marketplace)
+        return _compute_listing_bucket(listing, remote_ebay_active_ids, marketplace, canonical=canonical)
     projections = tuple(
         (
             str(getattr(row, "marketplace", "")),
@@ -443,7 +443,7 @@ def _listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] | None = 
     cached = _LISTING_BUCKET_CACHE.get(int(listing_id))
     if cached and cached[0] == cache_key:
         return cached[1]
-    bucket = _compute_listing_bucket(listing, remote_ebay_active_ids, marketplace)
+    bucket = _compute_listing_bucket(listing, remote_ebay_active_ids, marketplace, canonical=canonical)
     if len(_LISTING_BUCKET_CACHE) >= 5000:
         _LISTING_BUCKET_CACHE.clear()
     _LISTING_BUCKET_CACHE[int(listing_id)] = (cache_key, bucket)
@@ -1076,8 +1076,8 @@ def _safe_marketplace_response(value):
 def _serialize_listing_summary(listing: Listing) -> dict:
     sync_listing_review_state(listing=listing)
     base = ListingResponse.model_validate(listing).model_dump()
-    base["queue_bucket"] = _listing_bucket(listing)
     base["canonical_readiness"] = canonical_listing_readiness(listing)
+    base["queue_bucket"] = _listing_bucket(listing, canonical=base["canonical_readiness"])
     canonical = base["canonical_readiness"] if isinstance(base["canonical_readiness"], dict) else {}
     base["needs_review"] = canonical.get("queue") == "NEEDS_REVIEW"
     base["attention_reasons"] = [str(reason) for reason in (canonical.get("blocking_reasons") or []) if str(reason).strip()]
@@ -1992,6 +1992,7 @@ def get_listings(
     sort_by: str | None = Query(default="updated", max_length=32),
     sort_dir: str | None = Query(default="desc", max_length=4),
     summary_only: bool = Query(default=False),
+    include_aggregates: bool = Query(default=True),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -2154,7 +2155,12 @@ def get_listings(
         provenance marker only; it never hydrates Listing ORM objects.  The
         same tenant/search/visibility predicates are supplied by the caller.
         """
-        provenance_text = func.coalesce(cast(Listing.marketplace_data, String), "")
+        # Inspect only the authoritative pricing-analysis keys. Casting and
+        # substring-searching the entire marketplace_data document repeatedly
+        # forces PostgreSQL to detoast and scan large provider-response blobs
+        # for every row in the filtered catalog (Vine rows can contain tens of
+        # kilobytes of research history).
+        pricing_analysis = Listing.marketplace_data["pricing_analysis"]
         effective_price = (
             func.coalesce(Listing.sale_price, Listing.listing_price, Listing.suggested_price)
             if sold_view
@@ -2167,10 +2173,10 @@ def get_listings(
         # value.  Broad substring checks (especially ``etv``) previously
         # classified hundreds of legitimate Vine prices as missing.
         placeholder = or_(
-            provenance_text.ilike('%"placeholder": true%'),
-            provenance_text.ilike('%"fallback_without_approval": true%'),
-            provenance_text.ilike('%"price_state": "placeholder"%'),
-            provenance_text.ilike('%"provenance": "placeholder"%'),
+            pricing_analysis["placeholder"].as_boolean().is_(True),
+            pricing_analysis["fallback_without_approval"].as_boolean().is_(True),
+            func.lower(func.coalesce(pricing_analysis["price_state"].as_string(), "")) == "placeholder",
+            func.lower(func.coalesce(pricing_analysis["provenance"].as_string(), "")) == "placeholder",
         )
         # A confirmed published eBay listing necessarily had a real sale
         # price when it was created.  Legacy Vine metadata may still contain
@@ -2415,7 +2421,82 @@ def get_listings(
 
     resolved_page = page or 1
     resolved_page_size = page_size or 25
-    if needs_python_filtering:
+    aggregate_filters: list = []
+    aggregate_rows_for_metrics: list[Listing] = []
+    if not include_aggregates:
+        # Skip the rollup only. Page selection, canonical bucket membership,
+        # and total counts still run exactly as they do for aggregate callers.
+        if needs_python_filtering:
+            catalog_rows = db.execute(
+                statement.order_by(sort_expr, desc(Listing.updated_at), desc(Listing.id))
+            ).scalars().all()
+            filtered_rows = []
+            for listing in catalog_rows:
+                if not _matches_marketplace_filter(listing, normalized_marketplace, remote_ebay_active_ids):
+                    continue
+                if not _matches_readiness_filter(listing, normalized_readiness):
+                    continue
+                bucket_value = _listing_bucket(listing, remote_ebay_active_ids, normalized_marketplace)
+                if queue_values and bucket_value not in queue_values:
+                    continue
+                filtered_rows.append((listing, bucket_value))
+            total = len(filtered_rows)
+            bucket_counts = {}
+            for _, bucket_value in filtered_rows:
+                bucket_counts[bucket_value] = bucket_counts.get(bucket_value, 0) + 1
+            bucket_counts["all"] = total
+            bucket_counts["attention"] = bucket_counts.get("needs_attention", 0)
+            bucket_counts["vine"] = sum(1 for listing, _ in filtered_rows if _is_vine_source(listing))
+            start = (resolved_page - 1) * resolved_page_size
+            rows = [listing for listing, _ in filtered_rows[start : start + resolved_page_size]]
+        else:
+            bucket_counts_rows = db.execute(
+                select(_listing_bucket_expression().label("bucket"), func.count())
+                .select_from(Listing)
+                .where(*all_filters)
+                .group_by("bucket")
+            ).all()
+            bucket_counts = {str(bucket): int(count) for bucket, count in bucket_counts_rows}
+            total = sum(bucket_counts.values())
+            bucket_counts["all"] = total
+            bucket_counts["attention"] = bucket_counts.get("needs_attention", 0)
+            if normalized_source == "amazon_vine":
+                bucket_counts["vine"] = total
+            else:
+                bucket_counts["vine"] = int(
+                    db.execute(
+                        select(func.count()).select_from(Listing).where(
+                            *all_filters,
+                            or_(Listing.source_type == "amazon_vine", Listing.source_type.ilike("%vine%")),
+                        )
+                    ).scalar_one()
+                )
+            rows = db.execute(
+                statement.order_by(sort_expr, desc(Listing.updated_at), desc(Listing.id))
+                .offset((resolved_page - 1) * resolved_page_size)
+                .limit(resolved_page_size)
+            ).scalars().all()
+        # Paginated catalog cards do not need an all-matching-rows financial
+        # rollup. Keep this opt-in so legacy/API callers retain the established
+        # aggregate contract while the interactive catalog can return its page
+        # without parsing large provider pricing histories and shipping JSON.
+        aggregate_summary = {
+            "aggregate_value": None,
+            "average_value": None,
+            "priced_count": None,
+            "price_source_counts": None,
+            "missing_price_count": None,
+            "shipping_min_total": None,
+            "shipping_max_total": None,
+            "listing_fee_total": None,
+            "sold_item_fee_total": None,
+            "expected_sold_fee_min_total": None,
+            "expected_sold_fee_max_total": None,
+            "net_before_shipping_total": None,
+            "net_after_shipping_min_total": None,
+            "net_after_shipping_max_total": None,
+        }
+    elif needs_python_filtering:
         rows = db.execute(
             statement.order_by(sort_expr, desc(Listing.updated_at))
         ).scalars().all()
@@ -2452,7 +2533,6 @@ def get_listings(
         start = (resolved_page - 1) * resolved_page_size
         rows = rows[start : start + resolved_page_size]
     else:
-        total = int(db.execute(select(func.count()).select_from(Listing).where(*all_filters)).scalar_one())
         bucket_counts_rows = db.execute(
             select(_listing_bucket_expression().label("bucket"), func.count())
             .select_from(Listing)
@@ -2460,17 +2540,24 @@ def get_listings(
             .group_by("bucket")
         ).all()
         bucket_counts = {str(bucket): int(count) for bucket, count in bucket_counts_rows}
+        # Each visible listing is assigned exactly one canonical SQL bucket.
+        # Reuse that grouped count instead of issuing a second full filtered
+        # catalog scan for an equivalent COUNT(*).
+        total = sum(bucket_counts.values())
         bucket_counts["all"] = total
         bucket_counts["attention"] = bucket_counts.get("needs_attention", 0)
-        bucket_counts["vine"] = int(
-            db.execute(
-                select(func.count())
-                .select_from(Listing)
-                .where(*all_filters, or_(Listing.source_type == "amazon_vine", Listing.source_type.ilike("%vine%")))
-            ).scalar_one()
-        )
+        if normalized_source == "amazon_vine":
+            bucket_counts["vine"] = total
+        else:
+            bucket_counts["vine"] = int(
+                db.execute(
+                    select(func.count())
+                    .select_from(Listing)
+                    .where(*all_filters, or_(Listing.source_type == "amazon_vine", Listing.source_type.ilike("%vine%")))
+                ).scalar_one()
+            )
         rows = db.execute(
-            statement.order_by(sort_expr, desc(Listing.updated_at))
+            statement.order_by(sort_expr, desc(Listing.updated_at), desc(Listing.id))
             .offset((resolved_page - 1) * resolved_page_size)
             .limit(resolved_page_size)
         ).scalars().all()
@@ -2482,7 +2569,11 @@ def get_listings(
                 aggregate_filters.append(or_(Listing.listing_price.is_(None), Listing.listing_price <= 0))
             elif normalized_readiness == "missing_category":
                 aggregate_filters.append(and_(Listing.category_id.is_(None), Listing.category_suggestion.is_(None)))
-    if needs_python_filtering:
+    if not include_aggregates:
+        # The page and queue counts above are still required; only the
+        # cross-catalog financial rollup is skipped.
+        pass
+    elif needs_python_filtering:
         # The filtered rows are already hydrated for the canonical queue
         # classifier.  Reusing them for the small catalog summary avoids a
         # second pair of expensive JSON/regexp aggregate scans that previously
@@ -2610,6 +2701,7 @@ def get_listings(
         "page_size": resolved_page_size,
         "total_pages": max(1, (total + resolved_page_size - 1) // resolved_page_size),
         "bucket_counts": bucket_counts,
+        "financial_summary_available": include_aggregates,
         "aggregate_value": aggregate_summary["aggregate_value"],
         "average_value": aggregate_summary["average_value"],
         "priced_count": aggregate_summary.get("priced_count", total),
@@ -3323,6 +3415,22 @@ def update_listing(
     manual_fields = [field for field in ("title", "description", "category_suggestion", "category_id", "item_specifics", "condition", "estimated_value", "suggested_price", "listing_price", "buy_it_now_price") if field in direct_updates]
     if manual_fields:
         source_metadata = mark_manual_field_provenance(dict(listing.source_metadata or {}), manual_fields)
+        if listing.source_type == "amazon_vine" and {"listing_price", "suggested_price", "buy_it_now_price"} & set(manual_fields):
+            source_metadata["operator_price_set_at"] = datetime.now(UTC).isoformat()
+            market = dict(listing.marketplace_data or {})
+            pricing = market.get("pricing_analysis") if isinstance(market.get("pricing_analysis"), dict) else {}
+            amount = resolve_authoritative_listing_price(listing)
+            pricing = {
+                **pricing,
+                "listing_price": amount,
+                "current_price": amount,
+                "price_source": "operator_override",
+                "provenance": "operator_override",
+                "needs_price_research": False,
+                "operator_price_set_at": source_metadata["operator_price_set_at"],
+            }
+            market["pricing_analysis"] = pricing
+            listing.marketplace_data = market
         if {"category_id", "category_suggestion"} & set(manual_fields):
             source_metadata = mark_operator_category_selection(
                 source_metadata,
@@ -4977,6 +5085,25 @@ def get_listing_pricing(
         raise HTTPException(status_code=404, detail="Listing not found")
     ensure_user_owns_resource(current_user, listing.user_id)
     return PricingService().get_pricing(db, listing_id)
+
+
+@router.post("/listings/{listing_id}/pricing/refresh")
+def refresh_vine_listing_price(
+    listing_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    listing = db.get(Listing, listing_id)
+    if not listing:
+        raise HTTPException(status_code=404, detail="Listing not found")
+    ensure_user_owns_resource(current_user, listing.user_id)
+    if str(listing.source_type or "").strip().lower() != "amazon_vine":
+        raise HTTPException(status_code=422, detail="Amazon price refresh is available for Vine listings only")
+    if listing.sold_at is not None or int(listing.quantity or 0) <= 0 or str(getattr(listing.status, "value", listing.status) or "").lower() == "archived":
+        raise HTTPException(status_code=409, detail="Sold or archived Vine inventory is not eligible for price refresh")
+    from app.workers.tasks import recover_vine_pricing_task
+    task = recover_vine_pricing_task.delay(int(current_user.id), 1, False, int(listing.id))
+    return {"status": "queued", "listing_id": int(listing.id), "task_id": str(task.id), "message": "Amazon price refresh queued; a valid Amazon offer or positive ETV will update the asking price automatically."}
 
 
 @router.get("/listings/{listing_id}/revisions")

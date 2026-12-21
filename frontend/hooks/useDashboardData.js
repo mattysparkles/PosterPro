@@ -41,10 +41,11 @@ export default function useDashboardData(userId, options = {}) {
   const listingSortBy = String(options.listingSortBy || '');
   const listingSortDir = String(options.listingSortDir || '');
   const listingSummaryOnly = options.listingSummaryOnly !== false;
+  const listingIncludeAggregates = options.listingIncludeAggregates !== false;
   const listingPageCacheKey = JSON.stringify({
     userId, paginateListings, listingPage, listingPageSize, listingSourceType,
     listingMarketplace, listingReadiness, listingSearch, listingQueue,
-    listingSortBy, listingSortDir, listingSummaryOnly,
+    listingSortBy, listingSortDir, listingSummaryOnly, listingIncludeAggregates,
   });
   const initialListingPage = readListingPageCache(listingPageCacheKey);
   const [clusters, setClusters] = useState([]);
@@ -98,6 +99,7 @@ export default function useDashboardData(userId, options = {}) {
   );
   const staticCacheRef = useRef({ key: null, loaded: false });
   const listingRequestRef = useRef(0);
+  const listingAbortRef = useRef(null);
 
   useEffect(() => {
     const cached = readListingPageCache(listingPageCacheKey);
@@ -115,6 +117,9 @@ export default function useDashboardData(userId, options = {}) {
       return;
     }
     const requestId = ++listingRequestRef.current;
+    listingAbortRef.current?.abort();
+    const listingController = new AbortController();
+    listingAbortRef.current = listingController;
     if (includeListings) setListingLoading(true);
     const shouldReloadStatic = staticCacheRef.current.key !== staticCacheKey || !staticCacheRef.current.loaded;
     const staticRequests = shouldReloadStatic ? [
@@ -149,8 +154,10 @@ export default function useDashboardData(userId, options = {}) {
             sortBy: listingSortBy,
             sortDir: listingSortDir,
             summaryOnly: listingSummaryOnly,
+            includeAggregates: listingIncludeAggregates,
+            signal: listingController.signal,
           })
-          : fetchListings({ sortBy: listingSortBy, sortDir: listingSortDir, summaryOnly: listingSummaryOnly })
+          : fetchListings({ sortBy: listingSortBy, sortDir: listingSortDir, summaryOnly: listingSummaryOnly, signal: listingController.signal })
       ) : Promise.resolve([]),
       ...staticRequests,
     ]);
@@ -159,6 +166,7 @@ export default function useDashboardData(userId, options = {}) {
     // A slower response for an older page/filter must never overwrite the
     // catalog selected by the operator (e.g. 25 rows arriving after 100).
     if (requestId !== listingRequestRef.current) return;
+    listingAbortRef.current = null;
     const listingResult = listingsResult.status === "fulfilled" ? listingsResult.value : [];
     const l = Array.isArray(listingResult) ? listingResult : asArray(listingResult?.items);
 
@@ -169,6 +177,7 @@ export default function useDashboardData(userId, options = {}) {
         page_size: Number(listingResult?.page_size || listingPageSize),
         total: Number(listingResult?.total || 0),
         total_pages: Number(listingResult?.total_pages || 1),
+        financial_summary_available: listingResult?.financial_summary_available !== false,
         bucket_counts: listingResult?.bucket_counts || {},
         aggregate_value: listingResult?.aggregate_value == null ? 0 : Number(listingResult.aggregate_value),
         average_value: listingResult?.average_value == null ? null : Number(listingResult.average_value),
@@ -273,6 +282,7 @@ export default function useDashboardData(userId, options = {}) {
     listingSortDir,
     listingSourceType,
     listingSummaryOnly,
+    listingIncludeAggregates,
     listingPageCacheKey,
     paginateListings,
     staticCacheKey,
@@ -284,7 +294,12 @@ export default function useDashboardData(userId, options = {}) {
     // page also exposes an explicit Reload Catalog action for operators who
     // want to fetch only after finishing a multi-select change.
     const timer = window.setTimeout(() => reload(), 450);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      listingRequestRef.current += 1;
+      listingAbortRef.current?.abort();
+      listingAbortRef.current = null;
+    };
   }, [reload]);
 
   const readyCount = useMemo(

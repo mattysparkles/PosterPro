@@ -397,7 +397,7 @@ def test_price_correction_can_restore_review_when_other_gates_pass():
 
 
 @pytest.mark.anyio
-async def test_needs_review_aggregate_excludes_vine_etv_fallback_prices(async_client):
+async def test_needs_review_aggregate_includes_vine_etv_fallback_asking_price(async_client):
     register = await async_client.post(
         "/auth/register",
         json={"full_name": "Review Price Owner", "email": f"review-price-{uuid4()}@example.com", "password": "supersecret123"},
@@ -419,12 +419,12 @@ async def test_needs_review_aggregate_excludes_vine_etv_fallback_prices(async_cl
     first = (await async_client.get("/listings", params={"queue": "review", "page": 1, "page_size": 1})).json()
     second = (await async_client.get("/listings", params={"queue": "review", "page": 2, "page_size": 25})).json()
     assert first["total"] == second["total"] == 2
-    # The only positive legacy amount is explicitly labeled as an ETV fallback,
-    # so it cannot contribute to a review-ready resale-price aggregate.
-    assert first["aggregate_value"] == second["aggregate_value"] == 0
-    assert first["average_value"] is second["average_value"] is None
-    assert first["priced_count"] == second["priced_count"] == 0
-    assert first["missing_price_count"] == second["missing_price_count"] == 2
+    # Under the approved Vine policy, positive ETV is a legitimate persisted
+    # asking price and contributes to the active review queue's price total.
+    assert first["aggregate_value"] == second["aggregate_value"] == 33.98
+    assert first["average_value"] == second["average_value"] == 33.98
+    assert first["priced_count"] == second["priced_count"] == 1
+    assert first["missing_price_count"] == second["missing_price_count"] == 1
     assert first["expected_sold_fee_min_total"] is None
     assert first["expected_sold_fee_max_total"] is None
     assert first["shipping_min_total"] is None

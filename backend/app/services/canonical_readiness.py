@@ -310,12 +310,15 @@ def has_authorized_vine_import_listing_price(listing: Any) -> bool:
     pricing = (getattr(listing, "marketplace_data", None) or {}).get("pricing_analysis", {})
     pricing = pricing if isinstance(pricing, dict) else {}
     provenance = _pricing_provenance(pricing)
+    if provenance in {"amazon_current_price", "vine_etv_fallback", "vine_import_listing_price"}:
+        return True
     recovery = metadata.get("recovery") if isinstance(metadata.get("recovery"), dict) else {}
     locked = recovery.get("operator_locked_fields") if isinstance(recovery.get("operator_locked_fields"), list) else []
     return bool(
         "listing_price" in locked or "price" in locked
         or provenance in {"operator", "operator_override", "operator_manual", "manual"}
         or metadata.get("operator_approved_price_at")
+        or metadata.get("operator_price_set_at")
     )
 
 
@@ -336,11 +339,14 @@ def resolve_authoritative_listing_price(listing: Any) -> float | None:
     pricing = marketplace_data.get("pricing_analysis") if isinstance(marketplace_data, dict) else None
     pricing = pricing if isinstance(pricing, dict) else {}
     provenance = _pricing_provenance(pricing)
-    # Vine rows need a real asking-price source or an operator-selected price.
-    # A machine-created positive amount can be stale, an ETV, or Amazon retail.
+    # Vine defaults are explicitly authorized asking prices under the current
+    # owner policy when their source provenance was persisted by the importer.
     if str(getattr(listing, "source_type", "") or "").strip().lower() == "amazon_vine":
         vine_ask = _positive_price(getattr(listing, "listing_price", None))
-        if vine_ask is not None and has_authorized_vine_import_listing_price(listing):
+        if vine_ask is not None and (
+            has_authorized_vine_import_listing_price(listing)
+            or provenance in {"amazon_current_price", "vine_etv_fallback", "vine_import_listing_price"}
+        ):
             return round(vine_ask, 2)
         return None
     operator_locked = False

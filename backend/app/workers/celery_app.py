@@ -185,8 +185,9 @@ celery_app.conf.update(
             "schedule": crontab(minute="*/15"),
             "args": [5, False],
         },
-        # Vine pricing recovery gathers bounded read-only eBay asking evidence.
-        # It never converts ETV/asking prices into approved marketplace asks.
+        # Vine pricing recovery refreshes bounded exact-ASIN offers and applies
+        # positive ETV fallback; manual overrides and publication approval stay
+        # protected. True missing-source gaps receive separate research.
         "recover-vine-pricing-every-15m": {
             "task": "recover_vine_pricing",
             "schedule": crontab(minute="*/15"),

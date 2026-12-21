@@ -1311,7 +1311,7 @@ def test_preflight_blocks_legacy_timeline_price_without_pricing_provenance(db_se
     assert "PRICING_EVIDENCE_MISSING" in {item["code"] for item in blockers}
 
 
-def test_preflight_requires_explicit_or_operator_vine_ask_and_rejects_etv_reference(db_session):
+def test_preflight_accepts_explicit_or_operator_vine_ask_and_positive_etv(db_session):
     _, listing = _seed_user_and_listing(db_session, title="Vine imported listing price")
     listing.source_type = "amazon_vine"
     listing.listing_price = 18.99
@@ -1325,8 +1325,8 @@ def test_preflight_requires_explicit_or_operator_vine_ask_and_rejects_etv_refere
     listing.source_metadata = {"estimated_tax_value":18.99}
     listing.marketplace_data = {"pricing_analysis":{"provenance":"vine_etv_fallback","price_source":"vine_estimated_tax_value_fallback","recommendation_eligible":False}}
     blockers = service._base_blockers(listing,"ebay",listing.marketplace_data["pricing_analysis"],args)
-    assert "PRICING_EVIDENCE_MISSING" in {item["code"] for item in blockers}
-    assert "PRICE_MISSING" in {item["code"] for item in blockers}
+    assert "PRICING_EVIDENCE_MISSING" not in {item["code"] for item in blockers}
+    assert "PRICE_MISSING" not in {item["code"] for item in blockers}
 
     listing.listing_price = None
     listing.suggested_price = 18.99

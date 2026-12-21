@@ -281,6 +281,13 @@ def _extract_amazon_product_facts(html: str) -> dict:
         title = _clean_text(og_title.group(1)) if og_title else ""
 
     price = _extract_asin_page_offer_price(html)
+    region = str(getattr(settings, "amazon_marketplace_region", "US") or "US").strip().upper()
+    price_currency = {
+        "US": "USD", "CA": "CAD", "MX": "MXN", "BR": "BRL", "UK": "GBP", "GB": "GBP",
+        "DE": "EUR", "FR": "EUR", "IT": "EUR", "ES": "EUR", "NL": "EUR", "SE": "SEK",
+        "PL": "PLN", "TR": "TRY", "AE": "AED", "SA": "SAR", "EG": "EGP", "IN": "INR",
+        "JP": "JPY", "AU": "AUD", "SG": "SGD",
+    }.get(region)
 
     bullets: list[str] = []
     bullet_block = re.search(r'<div[^>]+id="feature-bullets"[^>]*>(.*?)</div>', html, flags=re.I | re.S)
@@ -302,6 +309,8 @@ def _extract_amazon_product_facts(html: str) -> dict:
         "title": title[:512],
         "current_price": price,
         "price_source": "asin_product_offer_widget_v2" if price is not None else None,
+        "price_currency": price_currency if price is not None else None,
+        "price_marketplace_region": region if price is not None else None,
         "feature_bullets": bullets[:12],
         "specifications": details,
         "dimensions": _normalize_dimension_facts(details),

@@ -39,6 +39,10 @@ function formatApiErrorMessage(detail, fallback) {
 
 export async function jsonFetch(url, options = {}) {
   const controller = new AbortController();
+  const externalSignal = options.signal;
+  const abortFromCaller = () => controller.abort();
+  if (externalSignal?.aborted) controller.abort();
+  else externalSignal?.addEventListener('abort', abortFromCaller, { once: true });
   const timeoutMs = Number(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const timeoutId = Number.isFinite(timeoutMs) && timeoutMs > 0
     ? setTimeout(() => controller.abort(), timeoutMs)
@@ -46,18 +50,22 @@ export async function jsonFetch(url, options = {}) {
   let response;
   try {
     response = await fetch(url, {
+      ...options,
       credentials: "include",
       signal: controller.signal,
-      ...options,
     });
   } catch (error) {
     if (timeoutId) clearTimeout(timeoutId);
     if (error?.name === "AbortError") {
+      externalSignal?.removeEventListener('abort', abortFromCaller);
+      if (externalSignal?.aborted) throw error;
       throw new Error("Request timed out. Please retry.");
     }
+    externalSignal?.removeEventListener('abort', abortFromCaller);
     throw error;
   }
   if (timeoutId) clearTimeout(timeoutId);
+  externalSignal?.removeEventListener('abort', abortFromCaller);
   const contentType = response.headers.get("content-type") || "";
   const data = contentType.includes("application/json")
     ? await response.json()
@@ -461,8 +469,9 @@ export async function fetchListings(options = {}) {
   if (options.sortBy) params.set('sort_by', options.sortBy);
   if (options.sortDir) params.set('sort_dir', options.sortDir);
   if (options.summaryOnly) params.set('summary_only', 'true');
+  if (options.includeAggregates === false) params.set('include_aggregates', 'false');
   const suffix = params.toString() ? `?${params.toString()}` : '';
-  return jsonFetch(`${API_BASE}/listings${suffix}`, { timeoutMs: 60000 });
+  return jsonFetch(`${API_BASE}/listings${suffix}`, { timeoutMs: 60000, signal: options.signal });
 }
 
 export async function fetchPublicStorefrontListings(options = {}) {
@@ -1523,6 +1532,10 @@ export async function refreshPricingRecommendation(id) {
   return jsonFetch(`${API_BASE}/pricing/recommendations/${id}/refresh`, {
     method: "POST",
   });
+}
+
+export function refreshVineListingPrice(id) {
+  return jsonFetch(`${API_BASE}/listings/${id}/pricing/refresh`, { method: 'POST' });
 }
 
 export async function createPricingResearchSession(id) {

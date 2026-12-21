@@ -150,6 +150,8 @@ def test_repair_preserves_nonpricing_reason_in_compound_worker_message(db_sessio
     db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="amazon_vine", title="Compound blocker", listing_price=10,
+        source_metadata={"estimated_tax_value": 10},
+        marketplace_data={"pricing_analysis": {"provenance": "vine_etv_fallback"}},
         processing_state="needs_attention",
         processing_blocking_reason="PRICING_EVIDENCE_MISSING; Required marketplace category missing",
     )

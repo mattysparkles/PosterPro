@@ -678,7 +678,7 @@ def test_ebay_effective_price_blocks_legacy_photo_intake_price_without_provenanc
     assert ebay_service._ebay_effective_price(listing) is None
 
 
-def test_ebay_effective_price_rejects_etv_and_amazon_offer_references():
+def test_ebay_effective_price_accepts_authorized_etv_and_amazon_defaults():
     listing = DummyListing()
     listing.source_type = "amazon_vine"
     listing.listing_price = 22.0
@@ -688,11 +688,11 @@ def test_ebay_effective_price_rejects_etv_and_amazon_offer_references():
 
     listing.source_metadata = {"estimated_tax_value": 22.0, "raw_row_json": {"Estimated Tax Value": "22.00"}}
     listing.marketplace_data = {"pricing_analysis": {"provenance": "vine_etv_fallback", "price_source": "vine_estimated_tax_value_fallback", "recommendation_eligible": False}}
-    assert ebay_service._ebay_effective_price(listing) is None
+    assert ebay_service._ebay_effective_price(listing) == 22.0
 
     listing.source_metadata = {"asin": "B000000000", "amazon_match_asin": "B000000000", "amazon_product_facts": {"current_price": 22.0, "price_source": "asin_product_offer_widget_v2"}}
-    listing.marketplace_data = {"pricing_analysis": {"provenance": "asin_matched_amazon_offer", "amazon_current_price": 22.0, "recommendation_eligible": False}}
-    assert ebay_service._ebay_effective_price(listing) is None
+    listing.marketplace_data = {"pricing_analysis": {"provenance": "amazon_current_price", "amazon_current_price": 22.0, "recommendation_eligible": False}}
+    assert ebay_service._ebay_effective_price(listing) == 22.0
 
     listing.listing_price = None
     listing.suggested_price = 22.0

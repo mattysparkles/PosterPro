@@ -1,8 +1,10 @@
 from app.models.models import Listing, PricingResearchJob, User
 
 
-def test_vine_pricing_recovery_persists_read_only_research_and_is_idempotent(monkeypatch, db_session):
+def test_vine_pricing_recovery_assigns_positive_etv_without_research_or_publication(monkeypatch, db_session):
     from app.workers import tasks
+    from app.services.amazon_media import AmazonProductMediaProvider
+    monkeypatch.setattr(AmazonProductMediaProvider, "fetch_product_page_facts", lambda *args, **kwargs: {})
 
     user = User(email="vine-pricing-worker@example.com", role="owner", is_admin=True)
     db_session.add(user)
@@ -42,13 +44,14 @@ def test_vine_pricing_recovery_persists_read_only_research_and_is_idempotent(mon
     first = tasks.recover_vine_pricing_task.apply(args=[user.id, 1, False]).get()
     db_session.expire_all()
     saved = db_session.get(Listing, listing.id)
+    assert first["researched"] == 0
+    assert first["price_repair"]["source_prices_assigned"] == 1
+    assert saved.listing_price == 48.0
+    assert saved.suggested_price == 48.0
+    assert saved.marketplace_data["pricing_analysis"]["provenance"] == "vine_etv_fallback"
+    assert db_session.query(PricingResearchJob).filter_by(listing_id=listing.id).count() == 1
     job = db_session.query(PricingResearchJob).filter_by(listing_id=listing.id).one()
-    assert first["researched"] == 1
-    assert job.status == "AUTO_COMPLETED"
-    assert saved.listing_price == original_ask
-    assert saved.suggested_price == original_suggestion
-    assert saved.marketplace_data["pricing_analysis"]["recommendation_eligible"] is False
-    assert saved.marketplace_data["pricing_analysis"]["unverified_estimate"]["basis"] == "active asking prices only"
+    assert job.status == "AUTO_BLOCKED"
 
     second = tasks.recover_vine_pricing_task.apply(args=[user.id, 1, False]).get()
     assert second["selected"] == 0

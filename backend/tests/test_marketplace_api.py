@@ -1010,13 +1010,15 @@ async def test_default_vine_catalog_uses_database_pagination(async_client, monke
 
     monkeypatch.setattr(listings_routes, "_listing_bucket", record_classification)
     response = await async_client.get(
-        "/listings?page=1&page_size=5&queue=all&source_type=amazon_vine&summary_only=true"
+        "/listings?page=1&page_size=5&queue=all&source_type=amazon_vine&summary_only=true&include_aggregates=false"
     )
 
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["total"] == 12
     assert payload["page_size"] == 5
+    assert payload["financial_summary_available"] is False
+    assert payload["aggregate_value"] is None
     assert len(payload["items"]) == 5
     assert {row["id"] for row in payload["items"]} <= expected_ids
     # The row classifier is invoked only by serialization of the requested
@@ -1025,7 +1027,7 @@ async def test_default_vine_catalog_uses_database_pagination(async_client, monke
     assert len(classified_ids) == 5
 
     second = await async_client.get(
-        "/listings?page=2&page_size=5&queue=all&source_type=amazon_vine&summary_only=true"
+        "/listings?page=2&page_size=5&queue=all&source_type=amazon_vine&summary_only=true&include_aggregates=false"
     )
     assert second.status_code == 200, second.text
     assert second.json()["total"] == 12
