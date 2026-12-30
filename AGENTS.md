@@ -1484,3 +1484,19 @@ requirements above. Credentials were not rotated or printed.
   available primary photos returning HTTP 200.
 - No listing, inventory quantity, store visibility, marketplace listing, or
   publication state was modified.
+
+## 2026-12-30 - Wholesale storefront photo gallery repair
+
+- Improved the same-day storefront so every stored listing photo is browseable
+  from each product card rather than showing only the first photo. Added direct
+  original-file fallback when a thumbnail cannot load, plus clear load-failure
+  handling.
+- Frontend Vitest suite: `74 passed` across `25` files; frontend production
+  build and CSS verification passed.
+- Deployed release `posterpro-20261230T225434Z-fb22c6a91d10` from source
+  commit `fb22c6a91d10633d7cc4150983abda8d77bda8d6`; release activation and
+  backend/frontend public health checks passed.
+- Live public page returned HTTP 200 and contains gallery controls. All `225`
+  stored photo thumbnails returned HTTP 200 with `image/*` content. 23 catalog
+  listings remain available; one listing still has no stored photos.
+- No listing or marketplace records were changed.
