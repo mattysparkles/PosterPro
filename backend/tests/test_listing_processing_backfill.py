@@ -66,6 +66,30 @@ def test_vine_quality_gate_accepts_exact_catalog_reference_for_human_review():
     assert _machine_review_quality_blockers(listing) == []
 
 
+def test_vine_downloaded_catalog_reference_is_reviewable_without_clearing_marketplace_rights():
+    listing = Listing(
+        source_type="amazon_vine",
+        title="Acme stainless steel kitchen organizer model KX205",
+        description=(
+            "Acme KX205 stainless steel kitchen organizer with a removable "
+            "storage tray and non-slip feet for countertop use."
+        ),
+        listing_images=[{
+            "storage_path": "/media/catalog-reference/kx205.jpg",
+            "is_reference": True,
+            "operator_state": "suggested",
+            "metadata": {"rights_state": "unverified"},
+        }],
+        marketplace_data={"pricing_analysis": {"provenance": "source_retail"}},
+    )
+
+    assert _machine_review_quality_blockers(listing) == []
+    # Human catalog visibility does not silently turn a reference into an
+    # authorized seller photo; destination preflight still owns that check.
+    assert listing.listing_images[0]["is_reference"] is True
+    assert listing.listing_images[0]["metadata"]["rights_state"] == "unverified"
+
+
 def test_vine_review_handoff_reconciles_category_and_reference_image_flags(db_session):
     user = User(email="vine-review-handoff-reconcile@example.com")
     db_session.add(user)

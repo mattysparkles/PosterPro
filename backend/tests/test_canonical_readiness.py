@@ -920,6 +920,28 @@ def test_queued_preflight_does_not_hide_completed_vine_from_approval_queue(db_se
     assert result["publishable"] is False
 
 
+def test_legacy_queued_preflight_error_does_not_become_listing_attention(db_session):
+    user = User(email="readiness-legacy-queued-preflight@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id, status=ListingStatus.PROCESSED, source_type="amazon_vine",
+        processing_state="needs_attention", needs_review=True,
+        processing_blocking_reason="Ebay preflight is queued.",
+        title="Acme stainless steel kitchen organizer model KX204",
+        description="A stainless steel kitchen organizer, model KX204, with a removable tray and stable base.",
+        category_id="123", category_suggestion="Home > Kitchen Storage", condition="New",
+        listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
+        condition_data={"condition_bucket":"new", "operator_review_required":False},
+        marketplace_data={"targets":["ebay"]},
+        source_metadata={"category_validation":{"status":"valid_local", "category_id":"123", "full_path":"Home > Kitchen Storage"}},
+    )
+    result = canonical_listing_readiness(listing)
+
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["attention_required"] is False
+
+
 def test_failed_ebay_does_not_hide_other_preflight_passed_destination(db_session):
     user = User(email="readiness-independent-destinations@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
@@ -1783,6 +1805,26 @@ def test_description_quality_reports_fact_coverage_and_source_noise():
     assert "Description contains source-page policy or navigation text" in result["blockers"]
     assert result["source_fact_count"] == 3
     assert result["source_facts_covered"] >= 1
+
+
+def test_description_quality_does_not_flag_product_phrase_as_scraped_navigation():
+    result = assess_description_quality(
+        "The portable organizer keeps a compact tool cart stable during normal use. "
+        "Its locking wheel and steel frame fit workshop storage.",
+        title="Portable Tool Cart Organizer",
+    )
+    assert result["has_source_noise"] is False
+
+
+def test_standalone_add_to_cart_analytics_line_is_source_noise():
+    result = assess_description_quality(
+        "Compact Acme work light with rechargeable battery and adjustable stand. "
+        "Useful for workshop and emergency lighting.\n"
+        "• Add to Cart logShoppableMetrics(\"module-5\", true): logShoppableMetrics(\"module-5\", true)",
+        title="Acme rechargeable work light",
+    )
+    assert result["has_source_noise"] is True
+    assert "Description contains source-page policy or navigation text" in result["blockers"]
 
 
 def test_codex_revenue_recovery_still_fails_source_copy_quality_gate(db_session):

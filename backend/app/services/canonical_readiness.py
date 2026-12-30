@@ -34,6 +34,7 @@ def _is_destination_blocker(value: str) -> bool:
         _DESTINATION_BLOCKER_PREFIX.match(text)
         or any(token in lowered for token in (
             "marketplace preflight", "selected marketplace", "intended marketplace", "taxonomy/policy access",
+            "preflight is queued", "preflight is running", "preflight could not be completed",
             "destination preflight", "destination readiness remains externally blocked",
             "browser extension is offline", "facebook browser extension",
             "facebook browser workflow", "facebook safe form diagnostic",
@@ -74,7 +75,12 @@ def _vine_image_supports_human_review(image: Any) -> bool:
     storage_path = str(image.get("storage_path") or image.get("url") or "").strip()
     if not storage_path:
         return False
+    # A downloaded catalog reference is enough for an operator to identify the
+    # item in PosterPro's private catalog. It is not seller photography and
+    # does not clear a marketplace's image authorization requirements.
     if not bool(image.get("is_reference")):
+        return True
+    if storage_path.startswith(("/media/", "/api/media/")):
         return True
     metadata = image.get("metadata") if isinstance(image.get("metadata"), dict) else {}
     if str(metadata.get("image_provenance") or "").strip().lower() == "product_catalog":
@@ -955,7 +961,7 @@ def canonical_listing_readiness(
                 ))
             ]
     description_quality = assess_description_quality(description, title=title, source_metadata=source_metadata)
-    if re.search(r"(?:free\s+shipping|free\s+returns?|\d+[- ]day\s+(?:refund|return|replacement)|add\s+to\s+cart|buy\s+now|return\s+policy)", description, re.IGNORECASE):
+    if description_quality.get("has_source_noise"):
         blockers.append("Description contains source-page policy or navigation text")
     source_facts = source_metadata.get("amazon_product_facts") if isinstance(source_metadata.get("amazon_product_facts"), dict) else source_metadata.get("source_facts")
     source_fact_count = 0

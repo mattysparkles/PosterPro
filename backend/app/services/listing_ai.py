@@ -420,7 +420,11 @@ def assess_description_quality(
     covered = sum(bool(text_tokens.intersection(set(re.findall(r"[a-z0-9]{4,}", value.lower())))) for value in fact_values)
     # Match source-page policy/navigation phrases, not ordinary product
     # language such as "replacement battery" or "replacement keycaps".
-    noise_markers = ("free 30-day", "refund", "add to cart", "buy now", "return policy", "sponsored", "delivery")
+    # Keep policy language detection specific enough not to reject product
+    # facts such as a replacement part or an item that supports a delivery
+    # workflow. Scraped navigation is often emitted as a standalone button
+    # line with analytics code appended to it.
+    noise_markers = ("free 30-day", "free shipping", "free returns", "return policy", "sponsored")
     internal_markers = (
         "marketplace listing", "built from the item details", "source facts",
         "source data", "stored source", "stored product information",
@@ -429,8 +433,11 @@ def assess_description_quality(
     )
     filler_markers = ("designed with quality and convenience", "reliability and functionality", "great for a variety of uses", "built to meet your needs")
     lowered_text = text.lower()
+    raw_text = str(description or "")
     has_noise = any(marker in lowered_text for marker in noise_markers) or bool(
         re.search(r"\b(?:free\s+\d+[- ]day\s+(?:refund|return|replacement)|refund\s*(?:or|/)\s*replacement|replacement\s+policy)\b", lowered_text)
+    ) or bool(
+        re.search(r"(?im)^\s*(?:[•*-]\s*)?(?:add to cart|buy now|return policy|delivery)\b.*(?:shoppablemetrics|sponsored|amazon|\.\.\.)", raw_text)
     )
     has_internal = any(marker in text.lower() for marker in internal_markers)
     has_filler = any(marker in text.lower() for marker in filler_markers)
