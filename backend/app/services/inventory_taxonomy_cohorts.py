@@ -65,10 +65,9 @@ def _identity(listing: Listing) -> tuple[str, str, str]:
 
 
 def _active(listing: Listing) -> bool:
-    labels = {str(value).strip().lower() for value in (listing.custom_labels or [])}
-    status = str(getattr(listing.status, "value", listing.status) or "").lower()
-    return not labels.intersection({"archived_vine", "archived_sold"}) and status not in {
-        "archived", "sold", "posted", "published", "rejected",
+    from app.services.archive_policy import listing_is_active_sellable
+    return listing_is_active_sellable(listing) and str(getattr(listing.status, "value", listing.status) or "").lower() not in {
+        "posted", "published",
     }
 
 

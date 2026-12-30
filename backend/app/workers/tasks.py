@@ -44,6 +44,7 @@ from app.services.listing_provenance import is_human_owned_field
 from app.services.category_rules import suggest_category_from_text
 from app.services.listing_review import derive_condition_data, derive_shipping_profile, normalize_listing_images
 from app.services.listing_processing import ListingProcessingService
+from app.services.archive_policy import archive_exclusion_clause, listing_is_archived
 from app.services.marketplace_execution import has_online_compatible_extension, resolve_execution_mode
 from app.services.marketplace_field_mapper import approved_payload_matches_listing, build_marketplace_payload, normalize_import_payload
 from app.services.marketplace_preflight import MarketplacePreflightService, compute_payload_hash
@@ -106,6 +107,7 @@ STALE_IMPORT_JOB_AFTER = timedelta(minutes=20)
 # Queued jobs can still be re-dispatched; the worker's atomic queued->running
 # claim prevents multiple broker messages from executing the same child.
 STALE_CROSSPOST_JOB_AFTER = timedelta(minutes=20)
+STALE_FACEBOOK_PREFLIGHT_REPAIR_AFTER = timedelta(hours=24)
 MAX_AUTOMATIC_CROSSPOST_ATTEMPTS = 3
 
 
@@ -902,8 +904,7 @@ def repair_vine_listing_quality_task(user_id: int | None = None, chunk_size: int
                         Listing.sold_at.is_(None),
                         Listing.quantity > 0,
                         Listing.status != ListingStatus.archived,
-                        not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%")),
-                        not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%")),
+                        archive_exclusion_clause(Listing),
                         # Revenue recovery is intentionally scoped to the
                         # current Vine inventory window. Historical unarchived
                         # rows must not consume this worker's bounded repair
@@ -986,8 +987,7 @@ def audit_published_vine_quality_task(user_id: int | None = None, limit: int = 2
             Listing.sold_at.is_(None),
             Listing.quantity > 0,
             Listing.status != ListingStatus.archived,
-            not_(func.coalesce(cast(Listing.custom_labels, Text), "").ilike("%archived_vine%")),
-            not_(func.coalesce(cast(Listing.custom_labels, Text), "").ilike("%archived_sold%")),
+            archive_exclusion_clause(Listing),
         ).order_by(Listing.updated_at.asc(), Listing.id.asc()).limit(max(1, int(limit or 200)))
         if user_id is not None:
             query = query.where(Listing.user_id == int(user_id))
@@ -1170,7 +1170,7 @@ def repair_google_listing_categories_task(user_id: int | None = None, limit: int
         ).all())
         candidate_rows = [
             row for row in candidate_rows
-            if not (set(str(label).casefold() for label in (row.custom_labels or [])) & {"archived_vine", "archived_sold"})
+            if not listing_is_archived(row)
             and int(row.id) not in active_remote_ids
         ]
         now = datetime.now(UTC)
@@ -1400,7 +1400,7 @@ def repair_google_listing_categories_task(user_id: int | None = None, limit: int
             if (
                 not locally_valid
                 or int(listing.id) in stale_remote_ids
-                or labels.intersection({"archived_vine", "archived_sold"})
+                or listing_is_archived(listing)
             ):
                 continue
             remaining = [
@@ -1816,9 +1816,7 @@ def _refresh_exact_vine_amazon_prices(db, *, user_id: int | None, limit: int, dr
     query = select(Listing).where(
         Listing.source_type == "amazon_vine", Listing.sold_at.is_(None), Listing.quantity > 0,
         Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
-        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%"))),
-        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%"))),
-        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_ebay%"))),
+        archive_exclusion_clause(Listing),
     )
     if user_id is not None:
         query = query.where(Listing.user_id == int(user_id))
@@ -1943,9 +1941,7 @@ def recover_vine_pricing_task(self, user_id: int | None = None, limit: int = 5, 
             Listing.sold_at.is_(None),
             Listing.quantity > 0,
             Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
-            or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%"))),
-            or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%"))),
-            or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_ebay%"))),
+            archive_exclusion_clause(Listing),
         )
         if user_id is not None:
             query = query.where(Listing.user_id == int(user_id))
@@ -3877,15 +3873,19 @@ def repair_blocked_facebook_publish_targets_task(limit: int = 25) -> dict[str, A
     """Revalidate authorized Facebook targets blocked before any submit call.
 
     Only deterministic category/shipping preflight blocks with zero provider
-    attempts are eligible. Failed or ambiguous submissions are never replayed.
+    attempts and a fresh durable request are eligible. Older requests require
+    operator review; a historical approval is not an indefinite replay token.
+    Failed or ambiguous submissions are never replayed.
     """
     repaired: list[int] = []
+    fresh_after = datetime.now(UTC).replace(tzinfo=None) - STALE_FACEBOOK_PREFLIGHT_REPAIR_AFTER
     with SessionLocal() as db:
         jobs = db.execute(
             select(MarketplaceCrosspostJob)
             .where(
                 MarketplaceCrosspostJob.status.in_(["blocked", "failed"]),
                 cast(MarketplaceCrosspostJob.target_marketplaces, Text).ilike("%facebook%"),
+                MarketplaceCrosspostJob.updated_at >= fresh_after,
             )
             .order_by(MarketplaceCrosspostJob.created_at.asc(), MarketplaceCrosspostJob.id.asc())
             .with_for_update(skip_locked=True)
@@ -5300,8 +5300,7 @@ def refresh_listing_marketplace_preflight_task(self, listing_id: int, marketplac
             or str(getattr(listing.status, "value", listing.status) or "").lower() in {"published", "sold", "archived"}
             or listing.sold_at
             or int(listing.quantity or 0) <= 0
-            or labels.intersection({"archived_vine", "archived_sold", "archived_ebay"})
-            or str(archive_state.get("status") or "").lower() in {"archived", "unpublished", "remote_state_unknown", "partially_unpublished", "unpublishing", "archive_failed"}
+            or listing_is_archived(listing)
         )
         if not preserve_lifecycle:
             canonical_queue = str(canonical.get("queue") or "").strip().upper()
@@ -5396,8 +5395,7 @@ def sweep_legacy_listing_preflights_task(batch_size: int = 25) -> dict[str, int]
             Listing.status.not_in([ListingStatus.PUBLISHED, ListingStatus.archived]),
             Listing.restricted_review_required.is_(False),
             Listing.processing_state.in_(["complete", "completed", "processed", "ready", "needs_attention", "blocked", "quality_repair_required", "retry"]),
-            not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%")),
-            not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%")),
+            archive_exclusion_clause(Listing),
         ).order_by(Listing.updated_at.asc(), Listing.id.asc()).limit(2000)).scalars().all()
         candidates = []
         for listing in rows:

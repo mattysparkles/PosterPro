@@ -46,12 +46,13 @@ celery_app.conf.update(
         # The durable dispatcher itself must execute on a queue with a live
         # consumer; otherwise Beat silently strands its watchdog on `posterpro`.
         "dispatch_queued_crosspost_jobs": {"queue": "posterpro-publish", "routing_key": "posterpro-publish", "priority": 0},
-        "resume_product_research_backlog": {"queue": "posterpro", "routing_key": "posterpro", "priority": 8},
+        "resume_product_research_backlog": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 6},
         "resume_image_identification_backlog": {"queue": "posterpro", "routing_key": "posterpro", "priority": 8},
-        # Review-only category work has its own bounded consumer. It must not
-        # compete with Vine imports/image repair or commercial publishing.
-        "process_marketplace_taxonomy_suggestion_job": {"queue": "posterpro-category", "routing_key": "posterpro-category", "priority": 5},
-        "resume_marketplace_category_suggestion_jobs": {"queue": "posterpro-category", "routing_key": "posterpro-category", "priority": 5},
+        # The category worker unit is not installed on the current host. Keep
+        # review-only taxonomy work on the active bounded inventory consumer
+        # until the dedicated service is installed; never strand Beat ticks.
+        "process_marketplace_taxonomy_suggestion_job": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 5},
+        "resume_marketplace_category_suggestion_jobs": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 5},
         # Inventory enrichment has a dedicated consumer.  Marketplace sync
         # and publication traffic must not starve the autonomous listing
         # pipeline or make its progress depend on an operator session.
@@ -60,6 +61,28 @@ celery_app.conf.update(
         "recover_vine_pricing": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 6},
         "reevaluate_legacy_recovery_attention": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 7},
         "refresh_listing_marketplace_preflight": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 8},
+        # These Beat-driven recovery/watchdog tasks used to fall through to
+        # the generic queue.  That consumer was retired during the specialized
+        # worker migration, so Beat accumulated duplicate global ticks there.
+        # Route each task to the bounded worker that owns its durable state.
+        "resume_waiting_ai_work": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 6},
+        "resume_vine_processing": {"queue": "posterpro-vine", "routing_key": "posterpro-vine", "priority": 6},
+        "dispatch_pending_hosted_bridge_polls": {"queue": "posterpro-publish", "routing_key": "posterpro-publish", "priority": 1},
+        "repair_blocked_facebook_publish_targets": {"queue": "posterpro-publish", "routing_key": "posterpro-publish", "priority": 0},
+        "repair_google_listing_categories": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 6},
+        "sweep_legacy_listing_preflights": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 7},
+        "resume_image_identification_backlog": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 6},
+        "repair_vine_listing_quality": {"queue": "posterpro-vine", "routing_key": "posterpro-vine", "priority": 6},
+        "audit_published_vine_quality": {"queue": "posterpro-vine", "routing_key": "posterpro-vine", "priority": 5},
+        "sync_ebay_active_listings": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 5},
+        "poll_for_sales": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 5},
+        "process_incoming_offers": {"queue": "posterpro-publish", "routing_key": "posterpro-publish", "priority": 0},
+        "send_personalized_offers": {"queue": "posterpro-publish", "routing_key": "posterpro-publish", "priority": 0},
+        "monitor_and_relist": {"queue": "posterpro-publish", "routing_key": "posterpro-publish", "priority": 0},
+        "process_overnight_storage_batches": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 4},
+        "flag_stale_listings": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 4},
+        "adjust_active_listing_prices": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 4},
+        "purge_expired_sold_media": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 2},
         "*": {"queue": "posterpro", "routing_key": "posterpro"},
     },
     imports=("app.workers.tasks",),
@@ -107,10 +130,6 @@ celery_app.conf.update(
         "flag-stale-listings-daily": {
             "task": "flag_stale_listings",
             "schedule": crontab(minute=5, hour=0),
-        },
-        "resume-marketplace-category-suggestion-jobs": {
-            "task": "resume_marketplace_category_suggestion_jobs",
-            "schedule": crontab(minute="*/1"),
         },
         "recover-intake-reconciliation-jobs-every-minute": {
             "task": "process_intake_reconciliation_jobs",

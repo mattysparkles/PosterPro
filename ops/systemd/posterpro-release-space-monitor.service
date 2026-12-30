@@ -1,0 +1,16 @@
+[Unit]
+Description=PosterPro release volume headroom monitor
+After=opt-apps-posterpro.mount
+Requires=opt-apps-posterpro.mount
+
+[Service]
+Type=oneshot
+Environment=POSTERPRO_RELEASE_VOLUME=/opt/apps/posterpro
+Environment=POSTERPRO_RELEASE_MIN_FREE_BYTES=8589934592
+StateDirectory=posterpro-release-space-monitor
+ExecStart=/opt/apps/posterpro/current/source/ops/release/monitor_release_space.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/opt/apps/posterpro
+ReadWritePaths=/var/lib/posterpro-release-space-monitor

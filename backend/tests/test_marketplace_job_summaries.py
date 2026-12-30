@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 
 from app.api.marketplace_jobs import _serialize_crosspost_job, _serialize_import_job
 from app.models.enums import ListingStatus, MarketplaceListingStatus
@@ -674,6 +675,36 @@ def test_blocked_facebook_category_target_is_refreshed_and_queued_without_replay
     assert job.task_id == "auto-repaired-facebook-task"
     assert job.execution_plan["automatic_preflight_repair_history"][0]["prior_blocker_codes"] == ["FACEBOOK_CATEGORY_MISSING"]
     assert dispatched and dispatched[0]["args"] == [job.id]
+
+
+def test_facebook_preflight_recovery_does_not_replay_stale_authorization(db_session, monkeypatch):
+    user = User(email="facebook-stale-recovery@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(user_id=user.id, status=ListingStatus.PROCESSED, title="Older blocked item", description="item", listing_price=20, quantity=1)
+    db_session.add(listing)
+    db_session.flush()
+    job = MarketplaceCrosspostJob(
+        user_id=user.id,
+        listing_id=listing.id,
+        target_marketplaces=["facebook"],
+        status="blocked",
+        attempt_count=0,
+        updated_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(days=3),
+        result_summary={"results": [{"marketplace": "facebook", "status": "blocked", "response": {"error": [{"code": "FACEBOOK_CATEGORY_MISSING"}]}}]},
+    )
+    db_session.add(job)
+    db_session.commit()
+    monkeypatch.setattr(MarketplacePreflightService, "preflight_listing", lambda *_args: {"status": "ready", "blockers": [], "warnings": []})
+    dispatched = []
+    monkeypatch.setattr(tasks.process_marketplace_crosspost_job_task, "apply_async", lambda **kwargs: dispatched.append(kwargs))
+
+    result = tasks.repair_blocked_facebook_publish_targets_task.run(10)
+
+    db_session.refresh(job)
+    assert result["repaired_and_queued"] == []
+    assert job.status == "blocked"
+    assert dispatched == []
 
 
 def test_repair_splits_safe_facebook_target_from_ambiguous_combined_job(db_session, monkeypatch):

@@ -425,7 +425,10 @@ def canonical_listing_readiness(
     # inventory and must not inflate the Processing queue or be re-enqueued by
     # the resumable worker.
     labels = {str(value).strip().lower() for value in (getattr(listing, "custom_labels", None) or [])}
-    if labels.intersection({"archived_vine", "archived_sold"}):
+    from app.services.archive_policy import ARCHIVE_LABELS, TERMINAL_ARCHIVE_STATE_VALUES
+    archive_data = (getattr(listing, "marketplace_data", None) or {}).get("archive_state")
+    archive_state = str(archive_data.get("status") or "").strip().casefold() if isinstance(archive_data, dict) else ""
+    if labels.intersection(ARCHIVE_LABELS) or archive_state in TERMINAL_ARCHIVE_STATE_VALUES:
         return {
             "queue": "ARCHIVED",
             "blocking_reasons": [],
@@ -1557,14 +1560,23 @@ def canonical_listing_readiness(
             for value in (getattr(listing, "image_urls", None) or [])
             if str(value or "").strip()
         ]
-    has_reviewable_vine_image = any(
-        isinstance(image, dict)
-        and not bool(image.get("is_reference"))
-        and not bool(image.get("operator_rejected"))
-        and str(image.get("operator_state") or "").lower() != "rejected"
-        and bool(str(image.get("storage_path") or image.get("url") or "").strip())
-        for image in image_entries
-    )
+    def _vine_image_can_support_human_review(image: Any) -> bool:
+        if not isinstance(image, dict):
+            return False
+        if bool(image.get("operator_rejected")) or str(image.get("operator_state") or "").lower() == "rejected":
+            return False
+        storage_path = str(image.get("storage_path") or image.get("url") or "").strip()
+        if not storage_path:
+            return False
+        if not bool(image.get("is_reference")):
+            return True
+        metadata = image.get("metadata") if isinstance(image.get("metadata"), dict) else {}
+        # A downloaded Vine product-catalog image is useful for an operator's
+        # product review even though it is not an approved seller photo and
+        # cannot satisfy marketplace submission image authorization.
+        return str(metadata.get("image_provenance") or "").strip().lower() == "product_catalog"
+
+    has_reviewable_vine_image = any(_vine_image_can_support_human_review(image) for image in image_entries)
     vine_state = str(getattr(listing, "processing_state", "") or "").strip().lower()
     vine_review_terminal = (
         vine_state in {"complete", "completed", "processed", "needs_attention", "blocked", "failed", "quality_repair_required"}

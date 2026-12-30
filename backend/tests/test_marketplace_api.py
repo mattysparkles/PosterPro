@@ -2398,6 +2398,15 @@ async def test_public_storefront_lists_only_published_items(async_client, monkey
         listing_price=19.99,
         source_type="amazon_vine",
     )
+    catalog_only_id = seed_bucket_listing(
+        user_id,
+        status=ListingStatus.PROCESSED,
+        title="Vine Catalog Only Item",
+        description="This item is visible in the store catalog while awaiting review.",
+        listing_price=21.99,
+        source_type="amazon_vine",
+        source_metadata={"storefront_catalog_visible": True},
+    )
 
     db = database_module.SessionLocal()
     db.add(StorefrontProfile(user_id=user_id, slug=f"store-{user_id}", store_name="Storefront Owner Shop", enabled=True))
@@ -2409,6 +2418,7 @@ async def test_public_storefront_lists_only_published_items(async_client, monkey
     payload = response.json()
     item_ids = {row["id"] for row in payload["items"]}
     assert published_id in item_ids
+    assert catalog_only_id in item_ids
     assert draft_id not in item_ids
     storefront_item = next(row for row in payload["items"] if row["id"] == published_id)
     assert storefront_item["title"] == "Live Storefront Item"
@@ -2416,6 +2426,8 @@ async def test_public_storefront_lists_only_published_items(async_client, monkey
     assert storefront_item["thumbnail_url"]
     assert "ebay" in {link["marketplace"] for link in storefront_item["marketplace_links"]}
     assert storefront_item["thumbnail_url"].startswith("/media/")
+    catalog_only_item = next(row for row in payload["items"] if row["id"] == catalog_only_id)
+    assert catalog_only_item["marketplace_links"] == []
     detail = await async_client.get(f"/public/stores/store-{user_id}/products/{published_id}")
     assert detail.status_code == 200
     assert detail.json()["product"]["title"] == "Live Storefront Item"

@@ -17,6 +17,7 @@ from app.core.auth import ensure_user_owns_resource, ensure_vine_access, get_cur
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.models import Image, Listing, PricingResearchJob, VineImageRecoveryJob, VineImportBatch, VineImportItem, User
+from app.services.archive_policy import listing_is_archived
 from app.services.process_notifications import create_process_notification
 from app.services.vine_import_service import VineImportService
 from app.services.vine_image_recovery import candidate_file_exists, candidate_media_identity, inspect_candidate_file, serialize_job
@@ -55,8 +56,7 @@ def vine_pricing_recovery_status(
         "stale_research": 0,
     }
     for listing in rows:
-        labels = listing.custom_labels if isinstance(listing.custom_labels, list) else []
-        if listing.sold_at or (listing.quantity is not None and listing.quantity <= 0) or str(getattr(listing.status, "value", listing.status)).lower() in {"archived", "rejected", "sold", "deleted"} or any(str(label).lower() in {"archived_vine", "archived_sold", "sold", "deleted"} for label in labels):
+        if listing_is_archived(listing) or listing.sold_at or (listing.quantity is not None and listing.quantity <= 0) or str(getattr(listing.status, "value", listing.status)).lower() in {"rejected", "sold", "deleted"}:
             continue
         counts["active_vine_listings"] += 1
         source = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}

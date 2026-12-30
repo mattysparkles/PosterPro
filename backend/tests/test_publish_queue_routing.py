@@ -30,6 +30,45 @@ def test_intake_tasks_route_to_consumed_queues_not_unserved_default():
         assert routes[task_name]["queue"] == "posterpro-inventory"
 
 
+def test_beat_recovery_tasks_do_not_accumulate_on_unserved_default_queue():
+    routes = celery_app.conf.task_routes
+    expected = {
+        "resume_waiting_ai_work": "posterpro-inventory",
+        "resume_vine_processing": "posterpro-vine",
+        "dispatch_pending_hosted_bridge_polls": "posterpro-publish",
+        "repair_blocked_facebook_publish_targets": "posterpro-publish",
+        "repair_google_listing_categories": "posterpro-inventory",
+        "sweep_legacy_listing_preflights": "posterpro-preflight",
+        "resume_image_identification_backlog": "posterpro-inventory",
+        "resume_product_research_backlog": "posterpro-inventory",
+        "repair_vine_listing_quality": "posterpro-vine",
+        "audit_published_vine_quality": "posterpro-vine",
+        "sync_ebay_active_listings": "posterpro-preflight",
+        "poll_for_sales": "posterpro-preflight",
+        "process_incoming_offers": "posterpro-publish",
+        "send_personalized_offers": "posterpro-publish",
+        "monitor_and_relist": "posterpro-publish",
+        "process_overnight_storage_batches": "posterpro-inventory",
+        "flag_stale_listings": "posterpro-inventory",
+        "adjust_active_listing_prices": "posterpro-inventory",
+        "purge_expired_sold_media": "posterpro-inventory",
+    }
+    for task_name, queue in expected.items():
+        assert routes[task_name]["queue"] == queue, task_name
+        assert routes[task_name]["routing_key"] == queue, task_name
+
+
+def test_every_scheduled_task_routes_to_a_consumed_specialized_queue():
+    from app.workers.publish_dispatcher import celery_app as dispatcher_app
+
+    routes = celery_app.conf.task_routes
+    for app in (celery_app, dispatcher_app):
+        for schedule_name, entry in app.conf.beat_schedule.items():
+            task_name = entry["task"]
+            route = routes.get(task_name, routes.get("*", {}))
+            assert route.get("queue") != "posterpro", (schedule_name, task_name)
+
+
 def test_inventory_beat_schedule_uses_bounded_nonoverlapping_google_passes():
     schedule = celery_app.conf.beat_schedule
     from app.workers.celery_app import celery_app as task_worker_app

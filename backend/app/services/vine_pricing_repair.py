@@ -12,10 +12,10 @@ from datetime import UTC, datetime
 import math
 import re
 
-from sqlalchemy import Text, cast, not_, or_
 from sqlalchemy.orm import Session
 
 from app.models.models import Listing, ListingStatus
+from app.services.archive_policy import archive_exclusion_clause
 from app.services.canonical_readiness import canonical_listing_readiness, resolve_authoritative_listing_price
 
 
@@ -129,9 +129,7 @@ def repair_verified_vine_price_readiness(db: Session, *, apply: bool = False, li
         Listing.sold_at.is_(None),
         Listing.quantity > 0,
         Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
-        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%"))),
-        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%"))),
-        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_ebay%"))),
+        archive_exclusion_clause(Listing),
     )
     if listing_id is not None:
         query = query.filter(Listing.id == int(listing_id))

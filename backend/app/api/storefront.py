@@ -301,12 +301,18 @@ def _eligible_filters(profile: StorefrontProfile, *, search: str, category: str 
     # catalog is eligible even when an item is sold only through the store.
     # Marketplace purchase buttons are still independently gated on exact,
     # confirmed external listing identities in _product_payload/outbound.
-    public_listing_state = Listing.status.in_([ListingStatus.PUBLISHED, ListingStatus.posted])
+    # On-site catalog visibility is independent of marketplace publication.
+    # Vine reference-catalog items may be shown on the owner's storefront
+    # while their canonical listing remains in Draft/Needs Review and has no
+    # external marketplace listing identity.
+    storefront_catalog_visible = Listing.source_metadata["storefront_catalog_visible"].as_boolean().is_(True)
+    public_listing_state = or_(
+        Listing.status.in_([ListingStatus.PUBLISHED, ListingStatus.posted]),
+        storefront_catalog_visible,
+    )
     filters = [Listing.user_id == user_id, Listing.status != ListingStatus.archived, Listing.sold_at.is_(None), func.coalesce(Listing.quantity, 1) > 0, Listing.title.is_not(None), func.trim(Listing.title) != "", price > 0, or_(public_listing_state, live_projection, ebay_identity)]
-    labels = func.coalesce(func.lower(cast(Listing.custom_labels, String)), "")
-    filters.append(~labels.contains("archived_vine"))
-    filters.append(~labels.contains("archived_sold"))
-    filters.append(~labels.contains('"archived"'))
+    from app.services.archive_policy import archive_exclusion_clause
+    filters.append(archive_exclusion_clause(Listing))
     source = Listing.source_metadata["recovery"]
     filters.append(func.coalesce(or_(source["merged_into_recovery_item_id"].as_string().is_not(None), source["merged_into_recovery_group_id"].as_string().is_not(None)), False).is_(False))
     if search:

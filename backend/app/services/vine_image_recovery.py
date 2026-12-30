@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.services.image_quality import MAX_IMAGE_BYTES, validate_image_file
 from app.models.models import Listing, VineImageRecoveryJob
+from app.services.archive_policy import listing_is_archived
 
 MAX_ATTEMPTS = 4
 
@@ -26,7 +27,7 @@ def mark_listing_image_recovery_attention(db: Session, job: VineImageRecoveryJob
         Listing.user_id == job.user_id,
         Listing.source_type == "amazon_vine",
     )).scalar_one_or_none()
-    if listing is None or listing.sold_at is not None or int(listing.quantity or 0) <= 0:
+    if listing is None or listing_is_archived(listing) or listing.sold_at is not None or int(listing.quantity or 0) <= 0:
         return
     if str(getattr(listing.status, "value", listing.status) or "").lower() in {"published", "posted", "archived", "sold"}:
         return

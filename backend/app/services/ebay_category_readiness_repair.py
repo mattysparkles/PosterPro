@@ -7,6 +7,7 @@ from typing import Any
 from app.models.enums import ListingStatus
 from app.models.models import Listing
 from app.services.listing_provenance import is_human_owned_field
+from app.services.archive_policy import listing_is_archived
 from app.services.ebay_taxonomy import (
     category_by_id,
     listing_has_motors_semantics,
@@ -93,12 +94,8 @@ async def repair_ebay_category_readiness(db, listing: Listing, *, reason: str, a
         # Semantic repair is automatic enrichment. It may diagnose the
         # operator-selected leaf, but it never substitutes a different leaf.
         return {"classification": "OPERATOR_CATEGORY_PRESERVED", "status": "UNCHANGED", "changed": False, "category_id": str(listing.category_id or "")}
-    marketplace_data = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
-    archive_state = marketplace_data.get("archive_state") if isinstance(marketplace_data.get("archive_state"), dict) else {}
-    labels = str(listing.custom_labels or "").lower()
     if (
-        str(archive_state.get("status") or "").lower() in {"archived", "unpublished"}
-        or any(label in labels for label in ("archived_vine", "archived_ebay", "archived_sold"))
+        listing_is_archived(listing)
         or listing.sold_at is not None
         or int(listing.quantity or 0) <= 0
     ):

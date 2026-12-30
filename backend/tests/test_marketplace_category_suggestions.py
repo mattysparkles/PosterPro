@@ -204,12 +204,12 @@ def test_category_suggestion_worker_and_watchdog_are_registered():
     from app.workers.publish_dispatcher import celery_app as dispatcher_app
     assert "process_marketplace_taxonomy_suggestion_job" in celery_app.tasks
     assert "resume_marketplace_category_suggestion_jobs" in celery_app.tasks
-    assert any(item.get("task") == "resume_marketplace_category_suggestion_jobs"
-               for item in celery_app.conf.beat_schedule.values())
-    assert celery_app.conf.task_routes["process_marketplace_taxonomy_suggestion_job"]["queue"] == "posterpro-category"
-    assert celery_app.conf.task_routes["resume_marketplace_category_suggestion_jobs"]["queue"] == "posterpro-category"
-    assert any(item.get("task") == "resume_marketplace_category_suggestion_jobs"
-               for item in dispatcher_app.conf.beat_schedule.values())
+    assert not any(item.get("task") == "resume_marketplace_category_suggestion_jobs"
+                   for item in celery_app.conf.beat_schedule.values())
+    assert celery_app.conf.task_routes["process_marketplace_taxonomy_suggestion_job"]["queue"] == "posterpro-inventory"
+    assert celery_app.conf.task_routes["resume_marketplace_category_suggestion_jobs"]["queue"] == "posterpro-inventory"
+    assert sum(item.get("task") == "resume_marketplace_category_suggestion_jobs"
+               for item in dispatcher_app.conf.beat_schedule.values()) == 1
 
 
 def test_category_worker_recovers_system_error_without_counting_it_as_terminal(db_session, monkeypatch):

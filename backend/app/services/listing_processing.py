@@ -63,11 +63,8 @@ def _now() -> datetime:
 
 def _not_archived_listing():
     """Exclude retained historical rows from every active processing query."""
-    return and_(
-        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_vine%"))),
-        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_sold%"))),
-        or_(Listing.custom_labels.is_(None), not_(cast(Listing.custom_labels, Text).ilike("%archived_ebay%"))),
-    )
+    from app.services.archive_policy import archive_exclusion_clause
+    return archive_exclusion_clause(Listing)
 
 
 def _not_frozen_operator_payload():

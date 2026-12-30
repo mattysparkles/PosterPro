@@ -24,6 +24,7 @@ from app.services.amazon_product_discovery import AmazonProductDiscoveryService
 from app.services.ebay_service import _clip_specific_value, _derive_color, _derive_item_type, _fallback_aspect_value
 from app.services.listing_review import _shipping_number, classify_listing_image, derive_condition_data, derive_shipping_profile, normalize_listing_images, shipping_policy_for_user
 from app.services.listing_workspace import normalize_marketplace_data
+from app.services.archive_policy import archive_exclusion_clause, listing_is_archived
 # Vine retries may update machine-owned placeholders, but must preserve both
 # operator edits and Codex-recovered verified copy/data.
 from app.services.listing_provenance import is_preserved_field as is_human_owned_field
@@ -3198,13 +3199,8 @@ class VineImportService:
         return valid_urls
 
     def _is_archived_vine_listing(self, listing: Listing) -> bool:
-        status = str(listing.status or "").strip().lower()
-        labels = {str(value).strip().lower() for value in (listing.custom_labels or [])}
-        return (
-            status in {"archived", "sold", "closed"}
-            or bool(listing.sold_at)
-            or bool({"archived_vine", "archived_sold"} & labels)
-        )
+        status = str(getattr(listing.status, "value", listing.status) or "").strip().lower()
+        return status in {"sold", "closed"} or bool(listing.sold_at) or listing_is_archived(listing)
 
     def repair_vine_listing_images(
         self,
@@ -3527,23 +3523,16 @@ class VineImportService:
         limit: int | None = None,
         chunk_size: int = 50,
     ) -> dict:
-        query = select(Listing.id, Listing.custom_labels, Listing.status, Listing.sold_at).where(
+        query = select(Listing).where(
             Listing.user_id == user_id,
             Listing.source_type == "amazon_vine",
         )
-        raw_rows = db.execute(query.order_by(Listing.id.asc())).all()
+        raw_rows = db.execute(query.order_by(Listing.id.asc())).scalars().all()
         all_listing_ids = []
-        for listing_id, custom_labels, status, sold_at in raw_rows:
-            labels = custom_labels or []
-            normalized_labels = {str(label).strip().lower() for label in labels}
-            archived = (
-                str(status or "").strip().lower() in {"archived", "sold", "closed"}
-                or bool(sold_at)
-                or bool({"archived_vine", "archived_sold"} & normalized_labels)
-            )
-            if not include_archived and archived:
+        for listing in raw_rows:
+            if not include_archived and (listing_is_archived(listing) or str(listing.status or "").strip().lower() in {"sold", "closed"} or bool(listing.sold_at)):
                 continue
-            all_listing_ids.append(int(listing_id))
+            all_listing_ids.append(int(listing.id))
         processed_listing_ids: list[int] = []
         totals = {
             "updated": 0,
@@ -3611,14 +3600,7 @@ class VineImportService:
         rows = db.execute(query).all()
         listing_ids: list[int] = []
         for listing, order_date in rows:
-            labels = list(listing.custom_labels or [])
-            normalized_labels = {str(label).strip().lower() for label in labels}
-            archived = (
-                str(listing.status or "").strip().lower() in {"archived", "sold", "closed"}
-                or bool(listing.sold_at)
-                or bool({"archived_vine", "archived_sold"} & normalized_labels)
-            )
-            if not include_archived and archived:
+            if not include_archived and (listing_is_archived(listing) or str(listing.status or "").strip().lower() in {"sold", "closed"} or bool(listing.sold_at)):
                 continue
             if only_missing_images:
                 if bool(listing.image_urls or []):
@@ -3672,8 +3654,7 @@ class VineImportService:
                 Listing.sold_at.is_(None),
                 Listing.quantity > 0,
                 Listing.status.notin_([ListingStatus.archived, ListingStatus.rejected]),
-                not_(func.coalesce(cast(Listing.custom_labels, String), "").ilike("%archived_vine%")),
-                not_(func.coalesce(cast(Listing.custom_labels, String), "").ilike("%archived_sold%")),
+                archive_exclusion_clause(Listing),
                 *([Listing.id.in_(list(dict.fromkeys(listing_ids)))] if listing_ids else []),
                 *(
                     [VineImportItem.order_date.is_not(None), VineImportItem.order_date >= since_order_date]

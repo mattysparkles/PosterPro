@@ -261,7 +261,7 @@ def _listing_bucket_expression():
     )))
     return case(
         (or_(Listing.sold_at.is_not(None), Listing.quantity <= 0), "sold"),
-        (and_(or_(custom_labels_text.contains("archived_vine"), custom_labels_text.contains("archived_ebay")), not_(incomplete_archive_state)), "archived"),
+        (and_(or_(custom_labels_text.contains("archived_vine"), custom_labels_text.contains("archived_ebay"), custom_labels_text.contains("archived_sold")), not_(incomplete_archive_state)), "archived"),
         (or_(confirmed_ebay_identity, confirmed_marketplace_projection), "published"),
         # An existing external listing is authoritative for queue visibility;
         # a later failed revise must not make an already-live item disappear
@@ -317,7 +317,8 @@ def _compute_listing_bucket(listing: Listing, remote_ebay_active_ids: set[str] |
         return "published"
     if listing.sold_at is not None or int(listing.quantity or 1) <= 0:
         return "sold"
-    if {"archived_vine", "archived_sold"} & labels:
+    from app.services.archive_policy import listing_is_archived
+    if listing_is_archived(listing):
         return "archived"
     has_live_projection = any(
         (str(getattr(getattr(row, "marketplace", None), "value", getattr(row, "marketplace", "")) or "").lower() == normalized_marketplace if normalized_marketplace else (remote_ebay_active_ids is None or str(getattr(row, "marketplace", "")).lower() not in {"ebay", "marketplacename.ebay"}))
@@ -753,7 +754,10 @@ def _serialize_listing_response(listing: Listing, seller_config: dict | None = N
     canonical = base["canonical_readiness"] if isinstance(base["canonical_readiness"], dict) else {}
     # Never serialize a stale persisted flag as if it still meant reviewable.
     base["needs_review"] = canonical.get("queue") == "NEEDS_REVIEW"
-    base["attention_reasons"] = [str(reason) for reason in (canonical.get("blocking_reasons") or []) if str(reason).strip()]
+    attention_reasons = [str(reason) for reason in (canonical.get("blocking_reasons") or []) if str(reason).strip()]
+    if canonical.get("queue") == "NEEDS_ATTENTION":
+        attention_reasons.extend(str(reason) for reason in (canonical.get("destination_blocking_reasons") or []) if str(reason).strip())
+    base["attention_reasons"] = list(dict.fromkeys(attention_reasons))
     base["processing_stage"] = listing.processing_stage
     marketplace_data = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
     base["description_regeneration_requests"] = list(marketplace_data.get("description_regeneration_requests") or [])[-10:]
@@ -1078,7 +1082,10 @@ def _serialize_listing_summary(listing: Listing) -> dict:
     base["queue_bucket"] = _listing_bucket(listing, canonical=base["canonical_readiness"])
     canonical = base["canonical_readiness"] if isinstance(base["canonical_readiness"], dict) else {}
     base["needs_review"] = canonical.get("queue") == "NEEDS_REVIEW"
-    base["attention_reasons"] = [str(reason) for reason in (canonical.get("blocking_reasons") or []) if str(reason).strip()]
+    attention_reasons = [str(reason) for reason in (canonical.get("blocking_reasons") or []) if str(reason).strip()]
+    if canonical.get("queue") == "NEEDS_ATTENTION":
+        attention_reasons.extend(str(reason) for reason in (canonical.get("destination_blocking_reasons") or []) if str(reason).strip())
+    base["attention_reasons"] = list(dict.fromkeys(attention_reasons))
     base["processing_stage"] = listing.processing_stage
     # The paginated Listings page uses the summary serializer.  Keep the
     # at-a-glance fields available on that path too; previously only the full
@@ -1700,11 +1707,8 @@ def _import_google_photos_album(
 
 
 def _is_archived_vine_listing(listing: Listing) -> bool:
-    labels = {str(label).strip().lower() for label in (listing.custom_labels or [])}
-    state = str(((listing.marketplace_data or {}).get("archive_state") or {}).get("status") or "").upper() if isinstance(listing.marketplace_data, dict) else ""
-    if state in {"REMOTE_STATE_UNKNOWN", "PARTIALLY_UNPUBLISHED", "UNPUBLISHING", "ARCHIVE_FAILED"}:
-        return False
-    return "archived_vine" in labels and (not state or state == "ARCHIVED")
+    from app.services.archive_policy import listing_is_archived
+    return listing_is_archived(listing)
 
 
 def _create_storage_batch(
@@ -2291,6 +2295,7 @@ def get_listings(
                 or_(
                     func.coalesce(func.lower(cast(Listing.custom_labels, String)), "").contains("archived_vine"),
                     func.coalesce(func.lower(cast(Listing.custom_labels, String)), "").contains("archived_sold"),
+                    func.coalesce(func.lower(cast(Listing.custom_labels, String)), "").contains("archived_ebay"),
                 ),
                 not_(or_(Listing.sold_at.is_not(None), Listing.quantity <= 0)),
             ))
@@ -2691,7 +2696,10 @@ def get_listings(
                 destination_readiness = canonical_listing_readiness(listing, marketplace=normalized_marketplace)
                 serialized["canonical_readiness"] = destination_readiness
                 serialized["needs_review"] = bool(destination_readiness.get("review_required"))
-                serialized["attention_reasons"] = [str(reason) for reason in (destination_readiness.get("blocking_reasons") or []) if str(reason).strip()]
+                attention_reasons = [str(reason) for reason in (destination_readiness.get("blocking_reasons") or []) if str(reason).strip()]
+                if destination_readiness.get("queue") == "NEEDS_ATTENTION":
+                    attention_reasons.extend(str(reason) for reason in (destination_readiness.get("destination_blocking_reasons") or []) if str(reason).strip())
+                serialized["attention_reasons"] = list(dict.fromkeys(attention_reasons))
     return {
         "items": serialized_items,
         "total": total,

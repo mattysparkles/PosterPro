@@ -167,6 +167,57 @@ def test_legacy_ebay_image_submission_gate_keeps_vine_out_of_ready_for_approval(
     assert any("image redistribution authorization" in str(reason).lower() for reason in result["destination_blocking_reasons"])
 
 
+def test_local_vine_catalog_image_is_reviewable_without_becoming_publishable(db_session):
+    user = User(email="readiness-vine-local-catalog-review@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        user=user,
+        status=ListingStatus.PROCESSED,
+        source_type="amazon_vine",
+        processing_state="complete",
+        title="Acme sealed stainless steel kitchen organizer model KX204",
+        description=(
+            "Acme stainless steel kitchen organizer, model KX204. Includes a "
+            "removable tray and non-slip feet for countertop storage."
+        ),
+        listing_price=29.99,
+        quantity=1,
+        category_id="123",
+        category_suggestion="Home > Kitchen Storage",
+        item_specifics={"Brand": "Acme", "Model": "KX204", "Material": "Stainless steel"},
+        image_urls=["/media/amazon-vine/kx204-front.jpg"],
+        listing_images=[{
+            "storage_path": "/media/amazon-vine/kx204-front.jpg",
+            "source_platform": "amazon_vine",
+            "operator_state": "suggested",
+            "is_reference": True,
+            "role": "primary",
+            "metadata": {"image_provenance": "product_catalog"},
+        }],
+        condition="New",
+        condition_data={"condition_bucket": "new_in_box", "operator_review_required": False},
+        shipping_profile={"manual_measurement_needed": False},
+        source_metadata={
+            "asin": "B0KX204TEST",
+            "amazon_product_facts": {"brand": "Acme", "model": "KX204", "material": "Stainless steel"},
+            "category_validation": {"status": "valid_local", "category_id": "123", "full_path": "Home > Kitchen Storage"},
+        },
+        marketplace_data={"targets": ["ebay"]},
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    result = canonical_listing_readiness(listing, marketplace="ebay")
+
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["human_review_ready"] is True
+    assert result["review_required"] is True
+    assert result["publishable"] is False
+    assert result["destination_publishable"] is False
+
+
 def test_completed_vine_is_reviewable_without_fresh_marketplace_preflight(db_session):
     user = User(email="vine-human-review-without-preflight@example.com")
     db_session.add(user)
