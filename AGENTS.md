@@ -1444,3 +1444,43 @@ requirements above. Credentials were not rotated or printed.
 - Frontend production build completed successfully with existing lint/image
   warnings. Host service restart and authenticated route/browser verification
   remain external to the restricted Codex namespace.
+# 2026-12-30 - Same-day wholesale catalog
+
+### Implemented and integrated
+- Added a read-only public route at `/wholesale/today` with the exact requested
+  ASIN priority list, mobile offer calculator, item selection, whole-lot offer,
+  reset control, image enlargement, expandable details, and monochrome print
+  styles. Offer values remain in browser state and are not submitted.
+- Added a public API serializer scoped to the existing `carriescloset` store
+  owner and exact ASIN metadata. It does not create listings or change
+  inventory, listing visibility, or marketplace publication state.
+- Only exposes safe product fields. Unverified eBay sold prices and retail
+  values are omitted; ETV is distinctly labeled as reference-only. Private
+  cost/minimum fields and price-shaped item specifics are excluded.
+
+### Catalog findings
+- The live database contained 23 exact-ASIN listings with quantity available;
+  seven requested ASINs had no usable in-stock listing. The HKN-130 ASIN exists
+  only in unlinked Vine import rows.
+- Matched ETV subtotal is `$4,571.34`; it is shown only as ETV/reference value.
+- 22 matched listings have local product photos that return HTTP 200. The
+  LAMZU mouse listing has no stored image or image-recovery candidate and shows
+  a photo-unavailable placeholder.
+- Possible unrelated USB hub candidates, kept out of the catalog pending
+  operator identification: listing `3590` / `B0HCNR4VCT`, listing `3594` /
+  `B0HGLJ69MC`, listing `2023` / `B0H33B2C45`, and listing `1089` /
+  `B0H11L9KXB`.
+
+### Tested, built, deployed, verified
+- Focused storefront tests: `2 passed`; frontend production build passed.
+- Full runtime release validation: backend `1,249 passed, 3 skipped`; bridge
+  `22 passed`; runtime preflight passed. Production schema ledger matched the
+  full candidate migration plan; no migration was applied.
+- Release `posterpro-20261230T221349Z-7dc966b748bc`, source commit
+  `7dc966b748bc86a07ed6404689c5d3fef0e44785`, deployed with guarded restart
+  and rollback. All nine application services are active.
+- Public page and API return HTTP 200. Public API verification returned 23
+  exact-ASIN products in priority order, seven missing ASINs, and 22/22
+  available primary photos returning HTTP 200.
+- No listing, inventory quantity, store visibility, marketplace listing, or
+  publication state was modified.
