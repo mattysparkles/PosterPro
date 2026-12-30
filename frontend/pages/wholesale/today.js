@@ -11,6 +11,9 @@ export default function WholesaleToday({ initialData }) {
   const [offers, setOffers] = useState({});
   const [lotOffer, setLotOffer] = useState('');
   const [zoomed, setZoomed] = useState(null);
+  const [photoIndexes, setPhotoIndexes] = useState({});
+  const [photoFallbacks, setPhotoFallbacks] = useState({});
+  const [brokenPhotos, setBrokenPhotos] = useState({});
 
   useEffect(() => {
     if (initialData) return;
@@ -61,12 +64,20 @@ export default function WholesaleToday({ initialData }) {
 
       <section className="wholesale-list" aria-label="Wholesale products">
         {(data?.products || []).map((item) => {
-          const image = item.image_urls?.[0];
+          const images = item.image_urls || [];
+          const photoIndex = Math.min(photoIndexes[item.asin] || 0, Math.max(0, images.length - 1));
+          const image = images[photoIndex];
+          const photoKey = `${item.asin}:${photoIndex}`;
+          const source = image && (photoFallbacks[photoKey] ? image : toThumbnailImageUrl(image, 512, 512));
           return <article className={`wholesale-card ${selected[item.asin] ? '' : 'wholesale-card-unselected'}`} key={item.asin}>
             <label className="wholesale-select"><input type="checkbox" checked={Boolean(selected[item.asin])} onChange={(event) => setSelected((current) => ({ ...current, [item.asin]: event.target.checked }))} /><span>Select item</span></label>
             <div className="wholesale-photo-wrap">
-              {image ? <button type="button" className="wholesale-photo-button" onClick={() => setZoomed(image)} aria-label={`Enlarge photo of ${item.title}`}><img className="wholesale-photo" src={toThumbnailImageUrl(image, 1000, 1000)} alt={item.title} /></button> : <div className="wholesale-photo-missing">Product photograph unavailable</div>}
-              {image ? <button type="button" className="wholesale-enlarge" onClick={() => setZoomed(image)}>Enlarge photo</button> : null}
+              {image && !brokenPhotos[photoKey] ? <button type="button" className="wholesale-photo-button" onClick={() => setZoomed(image)} aria-label={`Enlarge photo of ${item.title}`}><img className="wholesale-photo" src={source} alt={`${item.title} product photo ${photoIndex + 1} of ${images.length}`} onError={() => {
+                if (!photoFallbacks[photoKey] && image.startsWith('/media/')) setPhotoFallbacks((current) => ({ ...current, [photoKey]: true }));
+                else setBrokenPhotos((current) => ({ ...current, [photoKey]: true }));
+              }} /></button> : <div className="wholesale-photo-missing">{image ? 'This product photo could not be loaded' : 'Product photograph unavailable'}</div>}
+              {image && !brokenPhotos[photoKey] ? <button type="button" className="wholesale-enlarge" onClick={() => setZoomed(image)}>Enlarge photo</button> : null}
+              {images.length > 1 ? <div className="wholesale-gallery-controls"><button type="button" onClick={() => setPhotoIndexes((current) => ({ ...current, [item.asin]: (photoIndex + images.length - 1) % images.length }))} aria-label={`Previous ${item.title} photo`}>‹ Prev</button><span>Photo {photoIndex + 1} of {images.length}</span><button type="button" onClick={() => setPhotoIndexes((current) => ({ ...current, [item.asin]: (photoIndex + 1) % images.length }))} aria-label={`Next ${item.title} photo`}>Next ›</button></div> : null}
             </div>
             <div className="wholesale-copy">
               <h2>{item.title}</h2>
@@ -112,6 +123,8 @@ export default function WholesaleToday({ initialData }) {
         .wholesale-photo-wrap { position: relative; min-width: 0; }
         .wholesale-photo-button { display: flex; width: 100%; height: 100%; min-height: 190px; align-items: center; justify-content: center; border: 1px solid #e5e7eb; border-radius: 10px; background: #fff; padding: 4px; cursor: zoom-in; }
         .wholesale-photo { display: block; width: 100%; max-height: 370px; object-fit: contain; }
+        .wholesale-gallery-controls { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-top:7px; color:#374151; font-size:12px; font-weight:700; }
+        .wholesale-gallery-controls button { border:1px solid #9ca3af; border-radius:7px; padding:6px 9px; background:white; color:#111827; font-weight:800; }
         .wholesale-photo-missing { display:flex; min-height:190px; align-items:center; justify-content:center; background:#f3f4f6; color:#6b7280; text-align:center; }
         .wholesale-enlarge { position: absolute; right: 8px; bottom: 8px; border: 0; border-radius: 7px; padding: 7px 9px; background: #111827dd; color: white; font-size: 12px; font-weight: 700; }
         .wholesale-copy { min-width: 0; }
@@ -129,7 +142,7 @@ export default function WholesaleToday({ initialData }) {
         .wholesale-lightbox img { max-width: 100%; max-height: 100%; object-fit: contain; background: white; }
         .wholesale-lightbox button { position: absolute; top: 12px; right: 12px; border: 0; border-radius: 8px; padding: 10px 14px; background: white; color: #111827; font-weight: 800; }
         @media (max-width: 640px) { .wholesale-page { padding-inline: 10px; } .wholesale-header { margin-inline: -10px; } .wholesale-calculator { grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 9px; gap: 7px; } .wholesale-total { font-size: 10px; } .wholesale-total strong { font-size: 15px; } .wholesale-lot { grid-column: 1 / -1; } .wholesale-lot input { flex: 1; } .wholesale-reset { grid-column: 1 / -1; } .wholesale-card { grid-template-columns: 1fr; gap: 9px; } .wholesale-select { grid-column: auto; } .wholesale-photo-button { min-height: 235px; } .wholesale-photo { max-height: 330px; } .wholesale-copy h2 { font-size: 22px; } }
-        @media print { @page { size: auto; margin: 7mm; } body { background: white; color: black; font-family: Arial, sans-serif; } .wholesale-page { max-width: none; padding: 0; } .wholesale-header { margin: 0 0 8px; padding: 0 0 8px; background: white; color: black; border-bottom: 2px solid black; } .wholesale-brand { color: black; } .wholesale-subtitle { color: black; } .wholesale-calculator { position: static; display: flex; border: 2px solid black; border-radius: 0; box-shadow: none; } .wholesale-reference-note, .wholesale-match-note, .wholesale-actions .wholesale-button, .wholesale-select, .wholesale-enlarge, .wholesale-footer, .wholesale-lightbox { display: none !important; } .wholesale-actions { margin: 5px 0; } .wholesale-list { display: block; } .wholesale-card { display: block; page-break-inside: avoid; margin: 0 0 12px; padding: 8px 0; border: 0; border-bottom: 1px solid black; border-radius: 0; } .wholesale-photo-wrap { float: left; width: 25%; margin: 0 12px 8px 0; } .wholesale-photo-button { min-height: 0; height: 130px; border: 1px solid black; border-radius: 0; } .wholesale-photo { max-height: 125px; filter: grayscale(1); } .wholesale-copy h2 { font-size: 17px; } .wholesale-copy > p { margin: 3px 0; font-size: 11px; } .wholesale-offer { display: block; margin: 5px 0; font-size: 12px; } .wholesale-offer input { display: inline-block; width: 160px; height: 32px; border: 2px solid black; border-radius: 0; color: black; } details > *:not(summary) { display: none; } details summary { font-size: 11px; } }
+        @media print { @page { size: auto; margin: 7mm; } body { background: white; color: black; font-family: Arial, sans-serif; } .wholesale-page { max-width: none; padding: 0; } .wholesale-header { margin: 0 0 8px; padding: 0 0 8px; background: white; color: black; border-bottom: 2px solid black; } .wholesale-brand { color: black; } .wholesale-subtitle { color: black; } .wholesale-calculator { position: static; display: flex; border: 2px solid black; border-radius: 0; box-shadow: none; } .wholesale-reference-note, .wholesale-match-note, .wholesale-actions .wholesale-button, .wholesale-select, .wholesale-enlarge, .wholesale-gallery-controls, .wholesale-footer, .wholesale-lightbox { display: none !important; } .wholesale-actions { margin: 5px 0; } .wholesale-list { display: block; } .wholesale-card { display: block; page-break-inside: avoid; margin: 0 0 12px; padding: 8px 0; border: 0; border-bottom: 1px solid black; border-radius: 0; } .wholesale-photo-wrap { float: left; width: 25%; margin: 0 12px 8px 0; } .wholesale-photo-button { min-height: 0; height: 130px; border: 1px solid black; border-radius: 0; } .wholesale-photo { max-height: 125px; filter: grayscale(1); } .wholesale-copy h2 { font-size: 17px; } .wholesale-copy > p { margin: 3px 0; font-size: 11px; } .wholesale-offer { display: block; margin: 5px 0; font-size: 12px; } .wholesale-offer input { display: inline-block; width: 160px; height: 32px; border: 2px solid black; border-radius: 0; color: black; } details > *:not(summary) { display: none; } details summary { font-size: 11px; } }
       `}</style>
     </main>
   </>;
