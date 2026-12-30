@@ -1506,11 +1506,14 @@ def canonical_listing_readiness(
         and not processing_complete
         and not non_retryable_preflight_blocker
     )
+    # Copy repair is independent of destination validation. A blocked shipping
+    # policy or image authorization must not turn machine-owned scraped prose
+    # into an operator Attention item while the Vine repair loop is still
+    # responsible for rebuilding that prose from verified facts.
     transient_processing = transient_processing or (
         machine_description_pending
         and not destination_remote_live
         and not processing_complete
-        and not non_retryable_preflight_blocker
     )
     stage_order = [
         "source_enrichment", "image_enrichment", "category_resolution",

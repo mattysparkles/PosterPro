@@ -959,13 +959,16 @@ def test_machine_owned_vine_source_noise_stays_processing_for_automatic_rewrite(
         category_id="123", category_suggestion="Home > Lighting", condition="New",
         listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
         condition_data={"condition_bucket":"new", "operator_review_required":False},
-        marketplace_data={"targets":["ebay"]},
+        marketplace_data={"targets":["ebay"], "marketplace_preflight":{"by_marketplace":{"ebay":_preflight(
+            "blocked", [{"code":"EBAY_FULFILLMENT_POLICY_MISSING", "message":"Choose a shipping policy."}],
+        )}}},
         source_metadata={
             "asin":"B0W40TEST",
             "amazon_product_facts":{"brand":"Acme", "model":"W40", "feature_bullets":["Rechargeable work light with adjustable stand"]},
             "category_validation":{"status":"valid_local", "category_id":"123", "full_path":"Home > Lighting"},
         },
     )
+    _stamp_current_preflight(listing)
 
     result = canonical_listing_readiness(listing)
 
