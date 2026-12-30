@@ -126,6 +126,9 @@ class Listing(Base, TimestampMixin):
     stale_flag: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     source_type: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     source_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Independent on-site catalog visibility; this must never imply an
+    # external marketplace publish or be replaced by source-metadata refreshes.
+    storefront_catalog_visible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false", index=True)
     shipping_profile: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     needs_review: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     restricted_review_required: Mapped[bool] = mapped_column(Boolean, default=False, index=True)

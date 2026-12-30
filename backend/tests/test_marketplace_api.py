@@ -2405,7 +2405,7 @@ async def test_public_storefront_lists_only_published_items(async_client, monkey
         description="This item is visible in the store catalog while awaiting review.",
         listing_price=21.99,
         source_type="amazon_vine",
-        source_metadata={"storefront_catalog_visible": True},
+        storefront_catalog_visible=True,
     )
 
     db = database_module.SessionLocal()

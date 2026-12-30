@@ -305,7 +305,7 @@ def _eligible_filters(profile: StorefrontProfile, *, search: str, category: str 
     # Vine reference-catalog items may be shown on the owner's storefront
     # while their canonical listing remains in Draft/Needs Review and has no
     # external marketplace listing identity.
-    storefront_catalog_visible = Listing.source_metadata["storefront_catalog_visible"].as_boolean().is_(True)
+    storefront_catalog_visible = Listing.storefront_catalog_visible.is_(True)
     public_listing_state = or_(
         Listing.status.in_([ListingStatus.PUBLISHED, ListingStatus.posted]),
         storefront_catalog_visible,

@@ -18,6 +18,7 @@ MIGRATION_ALLOWLIST = (
     "20261123_vine_image_recovery_jobs.sql",
     "20261207_vine_title_only_recovery.sql",
     "20261213_pricing_research_sessions.sql",
+    "20261230_storefront_catalog_visibility.sql",
 )
 LEDGER = "posterpro_schema_migrations"
 BASELINE_VERSION = "baseline-existing-schema"
@@ -105,6 +106,8 @@ def apply_managed_migrations(database_url: str | URL, *, migration_dir: Path | N
                             "description": (
                                 "Durable operator-assisted pricing research sessions and comparables"
                                 if filename == "20261213_pricing_research_sessions.sql"
+                                else "Independent on-site catalog visibility separate from marketplace publication"
+                                if filename == "20261230_storefront_catalog_visibility.sql"
                                 else "Title-first Vine image recovery without mandatory ASIN and per-listing job identity"
                                 if filename == "20261207_vine_title_only_recovery.sql"
                                 else "Durable Vine exact-ASIN image recovery and operator review queue"
