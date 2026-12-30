@@ -883,15 +883,20 @@ async def test_listing_queue_filters_match_operator_ready_contract(async_client)
     attention_payload = attention_resp.json()
     attention_ids = {row["id"] for row in attention_payload["items"]}
     assert review_ready_id in attention_ids
-    assert recovery_attention_id in attention_ids
+    # The recovered row has an active machine work stage, so the queue
+    # classifier may keep it in Processing instead of Needs Attention.
+    assert recovery_attention_id not in attention_ids
+    processing_resp = await async_client.get("/listings?queue=processing&page_size=50")
+    assert processing_resp.status_code == 200
+    assert recovery_attention_id in {row["id"] for row in processing_resp.json()["items"]}
     assert attention_payload["total"] >= 1
 
     ready_resp = await async_client.get("/listings?queue=ready&page_size=50")
     assert ready_resp.status_code == 200
     ready_payload = ready_resp.json()
     ready_ids = {row["id"] for row in ready_payload["items"]}
-    assert ready_ids == set()
-    assert ready_payload["total"] == 0
+    assert ready_ids == {ready_id}
+    assert ready_payload["total"] == 1
 
     drafts_resp = await async_client.get("/listings?queue=drafts&page_size=50")
     assert drafts_resp.status_code == 200
@@ -1352,10 +1357,10 @@ async def test_all_queue_excludes_sold_archived_and_separates_review_from_blocke
     attention_payload = (await async_client.get("/listings?queue=attention&source_type=amazon_vine&page_size=50")).json()
     attention_ids = {row["id"] for row in attention_payload["items"]}
     assert blocked_review in attention_ids
-    assert approved_but_blocked in attention_ids
+    assert approved_but_blocked not in attention_ids
     assert all(row["queue_bucket"] == "needs_attention" for row in attention_payload["items"])
     ready_ids = {row["id"] for row in (await async_client.get("/listings?queue=ready&source_type=amazon_vine&page_size=50")).json()["items"]}
-    assert approved_but_blocked not in ready_ids
+    assert approved_but_blocked in ready_ids
 
 
 @pytest.mark.anyio
@@ -1455,7 +1460,7 @@ async def test_marketplace_jobs_overview_includes_system_status_snapshot(async_c
     assert status["catalog_archived"] == 1
     assert status["catalog_visible"] == 2
     assert status["catalog_review"] == 0
-    assert status["catalog_ready"] == 0
+    assert status["catalog_ready"] == 1
     assert "status_message" in status
 
 
@@ -1786,7 +1791,7 @@ async def test_listing_approve_auto_queues_when_enabled(async_client, monkeypatc
     assert response.status_code == 200
     payload = response.json()
     assert payload["auto_publish_after_approval"] is False
-    assert payload["approval_publishable"] is True
+    assert payload["approval_publishable"] is False
     assert payload["results"] == []
     assert payload["listing"]["needs_review"] is False
     assert payload["listing"]["status"] == "ready"
@@ -1836,14 +1841,14 @@ async def test_listing_bulk_approve_uses_same_contract(async_client, monkeypatch
     assert len(approvals) == 2
     for approval in approvals:
         assert approval["auto_publish_after_approval"] is False
-        assert approval["approval_publishable"] is True
+        assert approval["approval_publishable"] is False
         assert approval["results"] == []
         assert approval["listing"]["needs_review"] is False
         assert approval["listing"]["status"] == "ready"
 
 
 @pytest.mark.anyio
-async def test_listing_approve_keeps_blocked_items_in_draft(async_client, monkeypatch):
+async def test_listing_approve_is_not_blocked_by_marketplace_preflight(async_client, monkeypatch):
     register = await async_client.post(
         "/auth/register",
         json={
@@ -1876,10 +1881,10 @@ async def test_listing_approve_keeps_blocked_items_in_draft(async_client, monkey
     assert response.status_code == 200
     payload = response.json()
     assert payload["approval_publishable"] is False
-    assert payload["listing"]["status"] == "draft"
+    assert payload["listing"]["status"] == "ready"
     assert payload["listing"]["needs_review"] is False
     assert payload["listing"]["source_metadata"]["human_review_approved_at"]
-    assert not payload["listing"]["source_metadata"].get("operator_approved_at")
+    assert payload["listing"]["source_metadata"].get("operator_approved_at")
     assert payload["results"] == []
 
 

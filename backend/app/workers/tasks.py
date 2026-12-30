@@ -968,6 +968,17 @@ def repair_vine_listing_quality_task(user_id: int | None = None, chunk_size: int
         db.close()
 
 
+@celery_app.task(name="reconcile_vine_review_handoffs")
+def reconcile_vine_review_handoffs_task(user_id: int | None = None, batch_size: int = 200) -> dict[str, Any]:
+    """Durably recover completed Vine rows stranded by review-only gates."""
+    with SessionLocal() as db:
+        return ListingProcessingService().reconcile_vine_review_handoffs(
+            db,
+            user_id=user_id,
+            limit=max(1, min(int(batch_size or 200), 500)),
+        )
+
+
 @celery_app.task(name="audit_published_vine_quality")
 def audit_published_vine_quality_task(user_id: int | None = None, limit: int = 200) -> dict[str, Any]:
     """Audit live Vine copies without erasing remote identity or publishing.

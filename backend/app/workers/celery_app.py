@@ -73,6 +73,7 @@ celery_app.conf.update(
         "sweep_legacy_listing_preflights": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 7},
         "resume_image_identification_backlog": {"queue": "posterpro-inventory", "routing_key": "posterpro-inventory", "priority": 6},
         "repair_vine_listing_quality": {"queue": "posterpro-vine", "routing_key": "posterpro-vine", "priority": 6},
+        "reconcile_vine_review_handoffs": {"queue": "posterpro-vine", "routing_key": "posterpro-vine", "priority": 7},
         "audit_published_vine_quality": {"queue": "posterpro-vine", "routing_key": "posterpro-vine", "priority": 5},
         "sync_ebay_active_listings": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 5},
         "poll_for_sales": {"queue": "posterpro-preflight", "routing_key": "posterpro-preflight", "priority": 5},
@@ -91,6 +92,11 @@ celery_app.conf.update(
             "task": "sweep_legacy_listing_preflights",
             "schedule": crontab(minute="*/5"),
             "kwargs": {"batch_size": 25},
+        },
+        "reconcile-vine-review-handoffs-every-5m": {
+            "task": "reconcile_vine_review_handoffs",
+            "schedule": crontab(minute="*/5"),
+            "kwargs": {"batch_size": 200},
         },
         "adjust-active-listing-prices-every-24h": {
             "task": "adjust_active_listing_prices",

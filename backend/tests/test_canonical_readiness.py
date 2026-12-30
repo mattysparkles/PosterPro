@@ -218,6 +218,97 @@ def test_local_vine_catalog_image_is_reviewable_without_becoming_publishable(db_
     assert result["destination_publishable"] is False
 
 
+def test_vine_destination_category_and_exact_amazon_catalog_image_do_not_block_review(db_session):
+    user = User(email="vine-review-category-and-image-separation@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        user=user,
+        status=ListingStatus.draft,
+        source_type="amazon_vine",
+        processing_state="quality_repair_required",
+        processing_blocking_reason="CANONICAL_CATEGORY_INCOMPLETE",
+        title="Nobineck Pressurized Handheld Steam Cleaner for Kitchen Grout, 2500W",
+        description=(
+            "Nobineck handheld steam cleaner with a 2500W heater for cleaning "
+            "kitchen grout and other compatible hard surfaces. Review the "
+            "included attachments and product condition before publishing."
+        ),
+        listing_price=39.99,
+        quantity=1,
+        category_suggestion="Other > Needs category review",
+        condition="New",
+        listing_images=[{
+            "storage_path": "/media/catalog-reference/nobineck-steam-cleaner.jpg",
+            "source_platform": "amazon",
+            "is_reference": True,
+            "operator_state": "suggested",
+            "metadata": {
+                "asin": "B0HTNKSHZS",
+                "candidate_verdict": "valid_exact_product",
+                "quality_evidence": {"sha256": "a" * 64},
+                "rights_state": "unverified",
+            },
+        }],
+        source_metadata={"asin": "B0HTNKSHZS", "amazon_product_facts": {"product_type": "Kit"}},
+        marketplace_data={"targets": ["ebay"]},
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    result = canonical_listing_readiness(listing, marketplace="ebay")
+
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["review_required"] is True
+    assert result["human_review_ready"] is True
+    assert result["publishable"] is False
+    assert result["destination_publishable"] is False
+    assert any("category" in str(reason).lower() for reason in result["destination_blocking_reasons"])
+    assert "CANONICAL_CATEGORY_INCOMPLETE" not in result["canonical_blocking_reasons"]
+
+
+def test_vine_reference_photo_requires_separate_rights_for_ebay_publish(db_session):
+    user = User(email="vine-reference-photo-rights-remain-destination-gate@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        user=user,
+        status=ListingStatus.PROCESSED,
+        source_type="amazon_vine",
+        processing_state="complete",
+        title="Acme sealed kitchen organizer model KX205",
+        description="Acme KX205 kitchen organizer with a removable tray and nonslip feet.",
+        listing_price=29.99,
+        quantity=1,
+        category_id="123",
+        category_suggestion="Home > Kitchen Storage",
+        listing_images=[{
+            "storage_path": "/media/catalog-reference/kx205.jpg",
+            "source_platform": "amazon",
+            "is_reference": True,
+            "operator_state": "suggested",
+            "metadata": {
+                "asin": "B0KX205TEST",
+                "candidate_verdict": "valid_exact_product",
+                "quality_evidence": {"sha256": "b" * 64},
+                "rights_state": "unverified",
+            },
+        }],
+        source_metadata={"asin": "B0KX205TEST", "category_validation": {"status": "valid_local", "category_id": "123", "full_path": "Home > Kitchen Storage"}},
+        marketplace_data={"targets": ["ebay"]},
+    )
+    db_session.add(listing)
+    db_session.flush()
+
+    result = canonical_listing_readiness(listing, marketplace="ebay")
+
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["publishable"] is False
+    assert result["destination_publishable"] is False
+
+
 def test_completed_vine_is_reviewable_without_fresh_marketplace_preflight(db_session):
     user = User(email="vine-human-review-without-preflight@example.com")
     db_session.add(user)

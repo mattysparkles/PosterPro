@@ -8,7 +8,7 @@ from sqlalchemy import text
 
 from app.models.enums import ListingStatus, MarketplaceListingStatus, MarketplaceName
 from app.models.models import IntakePhotoBatch, Listing, ListingProcessingEvent, MarketplaceListing, MediaRecoveryItemGroup, MediaRecoveryRun, User, VineImportBatch, VineImportItem
-from app.services.listing_processing import ListingProcessingService, _needs_description_enrichment
+from app.services.listing_processing import ListingProcessingService, _machine_review_quality_blockers, _needs_description_enrichment
 from app.services.photo_enrichment import PhotoEnrichmentService
 from app.services.listing_review import derive_condition_data, derive_shipping_profile, normalize_listing_images
 from app.services.pricing_research_service import compute_listing_quality_summary
@@ -38,6 +38,129 @@ def test_machine_owned_google_copy_is_requeued_when_thin_but_operator_copy_is_pr
     assert _needs_description_enrichment(thin, source_type="intake_head_slate", source_metadata={}) is True
     assert _needs_description_enrichment(thin, source_type="intake_head_slate", source_metadata={"recovery": {"field_provenance": {"description": "operator"}}}) is False
     assert _needs_description_enrichment("A" * 220, source_type="intake_head_slate", source_metadata={}) is False
+
+
+def test_vine_quality_gate_accepts_exact_catalog_reference_for_human_review():
+    listing = Listing(
+        source_type="amazon_vine",
+        title="Acme stainless steel kitchen organizer model KX205",
+        description=(
+            "Acme KX205 stainless steel kitchen organizer with a removable "
+            "storage tray and non-slip feet for countertop use."
+        ),
+        category_suggestion="Other > Needs category review",
+        listing_images=[{
+            "storage_path": "/media/catalog-reference/kx205.jpg",
+            "is_reference": True,
+            "operator_state": "suggested",
+            "metadata": {
+                "asin": "B0KX205TEST",
+                "candidate_verdict": "valid_exact_product",
+                "quality_evidence": {"sha256": "c" * 64},
+                "rights_state": "unverified",
+            },
+        }],
+        marketplace_data={"pricing_analysis": {"provenance": "source_retail"}},
+    )
+
+    assert _machine_review_quality_blockers(listing) == []
+
+
+def test_vine_review_handoff_reconciles_category_and_reference_image_flags(db_session):
+    user = User(email="vine-review-handoff-reconcile@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id,
+        status=ListingStatus.draft,
+        source_type="amazon_vine",
+        title="Acme stainless steel kitchen organizer model KX206",
+        description=(
+            "Acme KX206 stainless steel kitchen organizer with a removable "
+            "storage tray and nonslip feet for countertop use."
+        ),
+        listing_price=29.99,
+        quantity=1,
+        category_suggestion="Other > Needs category review",
+        condition="New",
+        processing_state="quality_repair_required",
+        processing_blocking_reason="CANONICAL_CATEGORY_INCOMPLETE",
+        listing_images=[{
+            "storage_path": "/media/catalog-reference/kx206.jpg",
+            "source_platform": "amazon",
+            "is_reference": True,
+            "operator_state": "suggested",
+            "metadata": {
+                "asin": "B0KX206TEST",
+                "candidate_verdict": "valid_exact_product",
+                "quality_evidence": {"sha256": "d" * 64},
+                "rights_state": "unverified",
+            },
+        }],
+        source_metadata={"asin": "B0KX206TEST"},
+        marketplace_data={"targets": ["ebay"]},
+    )
+    db_session.add(listing)
+    db_session.commit()
+
+    result = ListingProcessingService().reconcile_vine_review_handoffs(
+        db_session, user_id=user.id, limit=10
+    )
+
+    db_session.refresh(listing)
+    assert result["promoted"] == 1
+    assert listing.needs_review is True
+    assert listing.processing_state == "complete"
+    assert listing.processing_blocking_reason is None
+    assert listing.source_metadata["review_handoff_reconciliation"]["previous_processing_blocker"] == "CANONICAL_CATEGORY_INCOMPLETE"
+
+
+def test_vine_review_handoff_preserves_ebay_image_rights_blocker(db_session):
+    user = User(email="vine-review-handoff-preserve-ebay-image-gate@example.com")
+    db_session.add(user)
+    db_session.flush()
+    blocker = "eBay submission requires at least one approved seller photo or authorized catalog/manufacturer image."
+    listing = Listing(
+        user_id=user.id,
+        status=ListingStatus.draft,
+        source_type="amazon_vine",
+        title="Acme stainless steel kitchen organizer model KX207",
+        description=(
+            "Acme KX207 stainless steel kitchen organizer with a removable "
+            "storage tray and nonslip feet for countertop use."
+        ),
+        listing_price=29.99,
+        quantity=1,
+        category_suggestion="Home > Kitchen Storage",
+        condition="New",
+        processing_state="needs_attention",
+        processing_blocking_reason=blocker,
+        listing_images=[{
+            "storage_path": "/media/catalog-reference/kx207.jpg",
+            "source_platform": "amazon",
+            "is_reference": True,
+            "operator_state": "suggested",
+            "metadata": {
+                "asin": "B0KX207TEST",
+                "candidate_verdict": "valid_exact_product",
+                "quality_evidence": {"sha256": "e" * 64},
+                "rights_state": "unverified",
+            },
+        }],
+        source_metadata={"asin": "B0KX207TEST"},
+        marketplace_data={"targets": ["ebay"]},
+    )
+    db_session.add(listing)
+    db_session.commit()
+
+    result = ListingProcessingService().reconcile_vine_review_handoffs(
+        db_session, user_id=user.id, limit=10
+    )
+
+    db_session.refresh(listing)
+    assert result["promoted"] == 1
+    assert listing.needs_review is True
+    assert listing.processing_blocking_reason == blocker
 
 
 def test_worker_backlog_summary_uses_sql_counts_without_catalog_readiness_loop(db_session, monkeypatch):
@@ -581,7 +704,7 @@ def test_resume_backlog_keeps_vine_without_authoritative_price_out_of_approval_q
     assert listing.status == ListingStatus.draft
     assert listing.processing_state == "blocked"
     assert listing.processing_blocking_reason
-    assert "verified marketplace category" in listing.processing_blocking_reason.lower()
+    assert "ebay listing policies are missing or invalid" in listing.processing_blocking_reason.lower()
     assert listing.processing_last_success_at is None
 
 
@@ -1083,12 +1206,14 @@ def test_review_contract_reconciliation_clears_only_unpublishable_unfrozen_rows(
     db_session.refresh(frozen)
     db_session.refresh(ready)
     db_session.refresh(remote_live)
-    # The deterministic audit now also removes the synthetic "ready" fixture:
-    # it lacks the required category, shipping and approved image evidence.
+    # The deterministic audit removes the synthetic "ready" fixture because
+    # its product copy and image evidence are incomplete. Marketplace category
+    # selection is destination work and no longer masquerades as canonical
+    # product completeness.
     assert result["invalidated"] == 2
     assert blocked.needs_review is False
     assert blocked.processing_state == "quality_repair_required"
-    assert blocked.processing_blocking_reason == "CANONICAL_CATEGORY_INCOMPLETE"
+    assert blocked.processing_blocking_reason == "DESCRIPTION_INCOMPLETE"
     assert blocked.title == "Unidentified photographed item"
     assert blocked.description == "Preserve this copy."
     assert blocked.image_urls == ["/media/recovery/item.jpg"]

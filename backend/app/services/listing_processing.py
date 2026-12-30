@@ -25,6 +25,7 @@ from app.services.canonical_readiness import (
     canonical_listing_readiness,
     hydrate_authoritative_listing_price,
     resolve_authoritative_listing_price,
+    _vine_image_supports_human_review,
     _is_vine_pricing_blocker,
 )
 from app.services.vine_taxonomy_repair import validate_or_resolve_vine_category
@@ -187,29 +188,29 @@ def _generic_placeholder(text: str | None) -> bool:
 
 
 def _machine_review_quality_blockers(listing: Listing) -> list[str]:
-    """Fail closed before exposing a machine draft as Needs Review.
+    """Check product-copy quality before exposing a machine draft for review.
 
-    Canonical readiness intentionally permits a human review for marketplace
-    configuration.  It was too permissive for product-draft quality: captions,
-    slate assets and opaque/default prices could be marked reviewable.  This
-    gate is product-only and deliberately leaves destination blockers in their
-    destination state.
+    Destination category selection and marketplace image rights stay in
+    destination preflight. Exact product-catalog references can support human
+    identification review; this function never changes their rights or
+    marketplace approval state. Captions, slate assets, and missing price
+    provenance remain product-review blockers.
     """
     blockers: list[str] = []
     title = _normalize_text(listing.title)
     if _generic_placeholder(title) or len(title) < 12:
         blockers.append("IDENTITY_OR_TITLE_INCOMPLETE")
-    category = _normalize_text(listing.category_suggestion)
-    if not category or _needs_category_refresh(category):
-        blockers.append("CANONICAL_CATEGORY_INCOMPLETE")
+    # A marketplace category is destination-specific work. Keep an unresolved
+    # category visible in destination preflight, but do not strand an otherwise
+    # identifiable product outside the operator review queue.
     description = _normalize_text(listing.description)
     if _generic_placeholder(description) or len(description) < 80:
         blockers.append("DESCRIPTION_INCOMPLETE")
     images = listing.listing_images if isinstance(listing.listing_images, list) else []
-    public_images = [image for image in images if isinstance(image, dict) and not image.get("is_reference")]
-    if not public_images:
+    review_images = [image for image in images if _vine_image_supports_human_review(image)]
+    if not review_images:
         blockers.append("PRODUCT_IMAGES_MISSING")
-    for image in public_images:
+    for image in review_images:
         metadata = image.get("metadata") if isinstance(image.get("metadata"), dict) else {}
         label = _normalize_text(image.get("label")).lower()
         path = _normalize_text(image.get("storage_path")).lower()
@@ -1165,6 +1166,104 @@ class ListingProcessingService:
         if changed and not dry_run:
             db.commit()
         return {"examined": len(changed), "invalidated": 0 if dry_run else len(changed), "dry_run": dry_run, "rows": changed}
+
+    def reconcile_vine_review_handoffs(
+        self,
+        db: Session,
+        *,
+        user_id: int | None = None,
+        limit: int = 200,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Move finished Vine drafts into human review without approving or publishing.
+
+        This convergence pass repairs legacy rows whose machine state was
+        stranded by category/reference-image gates. Destination blockers are
+        retained and still stop publication; only the review hand-off changes.
+        """
+        active_remote_projection = exists(
+            select(MarketplaceListing.id).where(
+                MarketplaceListing.listing_id == Listing.id,
+                MarketplaceListing.status.in_([
+                    MarketplaceListingStatus.PENDING,
+                    MarketplaceListingStatus.PUBLISHED,
+                    MarketplaceListingStatus.UPDATED,
+                    MarketplaceListingStatus.SOLD,
+                    MarketplaceListingStatus.CLOSED,
+                ]),
+            )
+        )
+        query = select(Listing).where(
+            Listing.source_type == "amazon_vine",
+            _not_archived_listing(),
+            Listing.status.notin_([ListingStatus.PUBLISHED, ListingStatus.posted, ListingStatus.archived, ListingStatus.rejected]),
+            Listing.ebay_listing_id.is_(None),
+            Listing.sold_at.is_(None),
+            Listing.quantity > 0,
+            Listing.needs_review.is_(False),
+            Listing.processing_state.in_([
+                PROCESSING_COMPLETE, "completed", "processed", PROCESSING_NEEDS_ATTENTION,
+                PROCESSING_BLOCKED, PROCESSING_QUALITY_REPAIR_REQUIRED, "failed",
+            ]),
+            not_(active_remote_projection),
+            Listing.source_metadata["operator_approved_at"].as_string().is_(None),
+            Listing.source_metadata["human_review_approved_at"].as_string().is_(None),
+        )
+        if user_id is not None:
+            query = query.where(Listing.user_id == user_id)
+        query = query.order_by(Listing.updated_at.asc(), Listing.id.asc()).limit(max(1, min(int(limit or 200), 500)))
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            query = query.with_for_update(skip_locked=True)
+
+        checked = promoted = 0
+        listing_ids: list[int] = []
+        for listing in db.execute(query).scalars().all():
+            checked += 1
+            readiness = canonical_listing_readiness(listing)
+            if not readiness.get("review_required") or str(readiness.get("queue") or "").upper() != "NEEDS_REVIEW":
+                continue
+            listing_ids.append(int(listing.id))
+            if dry_run:
+                continue
+            metadata = dict(listing.source_metadata or {})
+            prior_blocker = str(listing.processing_blocking_reason or "").strip()
+            review_only_blocker = prior_blocker.upper() == "CANONICAL_CATEGORY_INCOMPLETE" or (
+                prior_blocker.upper() == "PRODUCT_IMAGES_MISSING" and _has_reviewable_vine_image(listing)
+            )
+            if review_only_blocker:
+                handoff = metadata.get("review_handoff_reconciliation") if isinstance(metadata.get("review_handoff_reconciliation"), dict) else {}
+                metadata["review_handoff_reconciliation"] = {
+                    **handoff,
+                    "previous_processing_blocker": prior_blocker,
+                    "reason": "destination_requirements_are_separate_from_human_review",
+                    "recorded_at": _now().isoformat(),
+                }
+                listing.source_metadata = metadata
+                listing.processing_blocking_reason = None
+            listing.needs_review = True
+            listing.processing_state = PROCESSING_COMPLETE
+            listing.processing_stage = "review_handoff"
+            listing.processing_last_success_at = listing.processing_last_success_at or _now()
+            listing.processing_next_retry_at = None
+            listing.processing_lease_expires_at = None
+            listing.processing_last_error = None
+            listing.processing_error_stage = None
+            db.add(listing)
+            self._record_event(
+                db,
+                listing=listing,
+                event_type="review_handoff_reconciled",
+                stage="review_handoff",
+                message="Completed Vine product moved to Ready for Approval; destination checks remain separate.",
+                details={
+                    "destination_blocking_reasons": readiness.get("destination_blocking_reasons") or [],
+                    "review_only_blocker_cleared": review_only_blocker,
+                },
+            )
+            promoted += 1
+        if promoted and not dry_run:
+            db.commit()
+        return {"checked": checked, "promoted": promoted if not dry_run else 0, "candidate_listing_ids": listing_ids, "dry_run": dry_run}
 
     def admit_ai_repair_campaign(
         self,

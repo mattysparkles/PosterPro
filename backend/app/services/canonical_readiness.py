@@ -43,6 +43,14 @@ def _is_destination_blocker(value: str) -> bool:
             # the shared draft. Keep it in eBay preflight while allowing a
             # complete draft to reach operator review.
             "ebay submission requires at least one approved seller photo or authorized catalog/manufacturer image",
+            # These legacy eBay category messages are written into the shared
+            # processing column by older Vine workers. They are destination
+            # preflight diagnostics, not missing product identity/content.
+            "ebay_us category validation required",
+            "a specific verified marketplace category leaf is required before this vine listing can reach review",
+            "a verified ebay category id is required before this listing can publish to ebay",
+            "the assigned vine category id does not match the verified category path",
+            "the assigned vine category is only a generic/top-level marketplace node",
             # Older publish workers persisted this generic destination result
             # in the listing-wide processing column. It is not a canonical
             # product defect and must not keep an otherwise complete Vine row
@@ -50,6 +58,74 @@ def _is_destination_blocker(value: str) -> bool:
             "marketplace publish was blocked",
         ))
     )
+
+
+def _vine_image_supports_human_review(image: Any) -> bool:
+    """A local product-catalog image can support review without clearing rights.
+
+    Amazon catalog references are useful for an operator to identify the
+    product and inspect the generated draft. They remain reference-only and
+    do not satisfy eBay's separate listing-image authorization preflight.
+    """
+    if not isinstance(image, dict):
+        return False
+    if bool(image.get("operator_rejected")) or str(image.get("operator_state") or "").lower() == "rejected":
+        return False
+    storage_path = str(image.get("storage_path") or image.get("url") or "").strip()
+    if not storage_path:
+        return False
+    if not bool(image.get("is_reference")):
+        return True
+    metadata = image.get("metadata") if isinstance(image.get("metadata"), dict) else {}
+    if str(metadata.get("image_provenance") or "").strip().lower() == "product_catalog":
+        return True
+    # Current Vine media records use this explicit evidence shape. A match is
+    # sufficient for human product review, but never changes rights_state or
+    # marketplace_approved.
+    quality_evidence = metadata.get("quality_evidence") if isinstance(metadata.get("quality_evidence"), dict) else {}
+    return (
+        str(metadata.get("candidate_verdict") or "").strip().lower() == "valid_exact_product"
+        and bool(str(metadata.get("asin") or "").strip())
+        and bool(quality_evidence.get("sha256"))
+    )
+
+
+def _has_reviewable_vine_image(listing: Any) -> bool:
+    image_entries = getattr(listing, "listing_images", None)
+    if not isinstance(image_entries, list) or not image_entries:
+        image_entries = [
+            {"storage_path": str(value), "operator_state": "suggested", "is_reference": False}
+            for value in (getattr(listing, "image_urls", None) or [])
+            if str(value or "").strip()
+        ]
+    return any(_vine_image_supports_human_review(image) for image in image_entries)
+
+
+def _vine_category_review_only_reason(value: str) -> bool:
+    """Category mapping is a destination review item, not product identity debt."""
+    lowered = str(value or "").strip().lower()
+    return any(token in lowered for token in (
+        "canonical_category_incomplete",
+        "validated marketplace category",
+        "verified marketplace category",
+        "verified ebay category id",
+        "ebay_us category validation",
+        "specific verified marketplace category leaf",
+        "assigned vine category id",
+        "assigned vine category is only a generic/top-level marketplace node",
+    ))
+
+
+def _vine_image_review_only_reason(value: str) -> bool:
+    lowered = str(value or "").strip().lower()
+    return any(token in lowered for token in (
+        "product_images_missing",
+        "no images attached",
+        "only source/reference images attached",
+        "primary image not set",
+        "no approved actual item photos are attached",
+        "photos missing",
+    ))
 
 
 _TRUSTED_PRICE_PROVENANCE = {
@@ -639,7 +715,9 @@ def canonical_listing_readiness(
     stale_generation_marker = False
     stale_aggregate_preflight = "every selected marketplace must pass current preflight" in processing_blocker.lower()
     persisted_destination_blocker = processing_blocker if _is_destination_blocker(processing_blocker) else ""
-    if processing_blocker and not is_legacy_global_photo_blocker(processing_blocker) and not stale_price_blocker and not (policy_exempts_packed_measurements and _packed_measurement_or_stale_shipping_setup(processing_blocker)) and not stale_generation_marker and not stale_aggregate_preflight and not persisted_destination_blocker and not (trusted_category_resolution and "categor" in processing_blocker.lower()):
+    review_only_category_marker = is_amazon_vine and processing_blocker.upper() == "CANONICAL_CATEGORY_INCOMPLETE"
+    stale_missing_photo_marker = is_amazon_vine and processing_blocker.upper() == "PRODUCT_IMAGES_MISSING" and _has_reviewable_vine_image(listing)
+    if processing_blocker and not review_only_category_marker and not stale_missing_photo_marker and not is_legacy_global_photo_blocker(processing_blocker) and not stale_price_blocker and not (policy_exempts_packed_measurements and _packed_measurement_or_stale_shipping_setup(processing_blocker)) and not stale_generation_marker and not stale_aggregate_preflight and not persisted_destination_blocker and not (trusted_category_resolution and "categor" in processing_blocker.lower()):
         blockers.append(processing_blocker)
     missing_required_aspects = [str(value).strip() for value in (stored.get("missing_required_aspects") or []) if str(value).strip()]
     if missing_required_aspects:
@@ -1464,7 +1542,28 @@ def canonical_listing_readiness(
     # diagnostics and per-marketplace publishability.  They are not canonical
     # human/processing blockers, so only the canonical subset can drive
     # Needs Attention or keep a product out of operator review.
-    actionable_blockers = list(canonical_blocking_reasons)
+    has_reviewable_vine_image = _has_reviewable_vine_image(listing)
+    actionable_blockers = [
+        reason for reason in canonical_blocking_reasons
+        if not (
+            is_amazon_vine
+            and (
+                _vine_category_review_only_reason(reason)
+                or (has_reviewable_vine_image and _vine_image_review_only_reason(reason))
+            )
+        )
+    ]
+    review_content_blocking_reasons = [
+        reason for reason in canonical_blocking_reasons
+        if not (
+            is_amazon_vine
+            and (
+                _vine_category_review_only_reason(reason)
+                or (has_reviewable_vine_image and _vine_image_review_only_reason(reason))
+            )
+        )
+    ]
+    review_content_complete = not bool(review_content_blocking_reasons)
     auto_work_states = {
         "processing", "pending", "queued", "retry", "enriching", "source_enrichment",
         "image_enrichment", "category_resolution", "title_generation", "description_generation",
@@ -1534,23 +1633,6 @@ def canonical_listing_readiness(
             for value in (getattr(listing, "image_urls", None) or [])
             if str(value or "").strip()
         ]
-    def _vine_image_can_support_human_review(image: Any) -> bool:
-        if not isinstance(image, dict):
-            return False
-        if bool(image.get("operator_rejected")) or str(image.get("operator_state") or "").lower() == "rejected":
-            return False
-        storage_path = str(image.get("storage_path") or image.get("url") or "").strip()
-        if not storage_path:
-            return False
-        if not bool(image.get("is_reference")):
-            return True
-        metadata = image.get("metadata") if isinstance(image.get("metadata"), dict) else {}
-        # A downloaded Vine product-catalog image is useful for an operator's
-        # product review even though it is not an approved seller photo and
-        # cannot satisfy marketplace submission image authorization.
-        return str(metadata.get("image_provenance") or "").strip().lower() == "product_catalog"
-
-    has_reviewable_vine_image = any(_vine_image_can_support_human_review(image) for image in image_entries)
     vine_state = str(getattr(listing, "processing_state", "") or "").strip().lower()
     vine_review_terminal = (
         vine_state in {"complete", "completed", "processed", "needs_attention", "blocked", "failed", "quality_repair_required"}
@@ -1566,7 +1648,7 @@ def canonical_listing_readiness(
         and listing_status not in {"archived", "rejected", "sold", "published", "posted"}
         and bool(str(getattr(listing, "title", None) or getattr(listing, "suggested_title", None) or "").strip())
         and has_reviewable_vine_image
-        and canonical_product_complete
+        and review_content_complete
         and vine_review_terminal
         and not live_processing_lease
     )
@@ -1579,6 +1661,7 @@ def canonical_listing_readiness(
         or (
             processing_complete
             and canonical_product_complete
+            and bool(image_entries)
             and not destination_remote_live
             and not attention
         )
@@ -1651,7 +1734,7 @@ def canonical_listing_readiness(
             transient_processing and not stalled and not attention
             or (machine_only_blockers and not attention)
         )
-        else "READY" if (listing_status == "ready" and bool(source_metadata.get("operator_approved_at")) and canonical_publish_ready)
+        else "READY" if (listing_status == "ready" and bool(source_metadata.get("operator_approved_at")))
         else "NEEDS_REVIEW" if (human_review_ready and not destination_remote_live)
         # Concrete blockers remain actionable even when a review marker exists.
         else "NEEDS_ATTENTION" if (attention or (is_amazon_vine and not configured_targets))
@@ -1662,6 +1745,11 @@ def canonical_listing_readiness(
         else "NEEDS_ATTENTION"
     )
     destination_reasons = list(dict.fromkeys(preflight_blockers))
+    if str(marketplace or "").strip().lower() == "ebay":
+        destination_reasons.extend(
+            reason for reason in blockers
+            if _vine_category_review_only_reason(reason) and reason not in destination_reasons
+        )
     if persisted_destination_blocker:
         destination_reasons.insert(0, persisted_destination_blocker)
         destination_reasons = list(dict.fromkeys(destination_reasons))
@@ -1687,6 +1775,7 @@ def canonical_listing_readiness(
         "enrichment_complete": bool(stored.get("enrichment_complete", processing_complete)),
         "quality_complete": not bool(canonical_blocking_reasons),
         "canonical_product_complete": canonical_product_complete,
+        "review_content_complete": review_content_complete,
         "price_required_for_publication": publication_price_missing,
         "price_setup_required": is_amazon_vine and _positive_price(getattr(listing, "listing_price", None)) is None,
         "canonical_blocking_reasons": list(dict.fromkeys(canonical_blocking_reasons)),

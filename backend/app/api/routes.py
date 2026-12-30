@@ -1403,83 +1403,46 @@ def _approve_listing_for_user(
             "crosspost_mode": str(marketplace_data.get("crosspost_mode") or "approval_required"),
         }
     )
-    preflight_service = MarketplacePreflightService()
-    preflight_results: dict[str, dict] = {}
     blockers_by_market: dict[str, list[dict]] = {}
     ready_markets: list[str] = []
     warning_markets: list[str] = []
     for market in targets:
-        evaluation = preflight_service.evaluate_publishability(db, listing, market, refresh=True)
-        preflight = evaluation["preflight"]
-        preflight_results[market] = preflight
-        blockers = [item for item in (preflight.get("blockers") or []) if isinstance(item, dict)]
-        warnings = [item for item in (preflight.get("warnings") or []) if isinstance(item, dict)]
-        if blockers:
-            blockers_by_market[market] = blockers
-        if (
-            not blockers
-            and bool(evaluation.get("publishable"))
-            and str(preflight.get("status") or "").strip().lower() in {"ready", "ready_with_warnings"}
-        ):
+        readiness = canonical_listing_readiness(listing, marketplace=market)
+        if bool(readiness.get("destination_publishable")):
             ready_markets.append(market)
-        if warnings:
+        destination_reasons = [
+            str(reason).strip()
+            for reason in (readiness.get("destination_blocking_reasons") or [])
+            if str(reason).strip()
+        ]
+        if destination_reasons:
+            blockers_by_market[market] = [
+                {"code": "DESTINATION_CHECK_REQUIRED", "message": reason}
+                for reason in destination_reasons
+            ]
+        warning_values = [str(value).strip() for value in (readiness.get("warnings") or []) if str(value).strip()]
+        if warning_values:
             warning_markets.append(market)
 
-    # Approval is destination-scoped: one passing destination can be approved
-    # without concealing failures on the others. Only passing destinations can
-    # be queued; the failed destination results remain attached for repair.
+    # Operator approval is a local review decision. It must not run a fresh
+    # marketplace check or be blocked by destination execution diagnostics;
+    # the publish action performs live destination validation immediately
+    # before any remote submission.
     publish_ready = bool(ready_markets)
 
     source_metadata = dict(listing.source_metadata or {})
     reviewed_at = datetime.utcnow().isoformat()
     source_metadata["human_review_approved_at"] = reviewed_at
     source_metadata["human_review_approved_by_user_id"] = current_user.id
-    if publish_ready:
-        # This marker remains the explicit publication authorization consumed
-        # by the marketplace queue. Human review approval alone never grants it.
-        source_metadata["operator_approved_at"] = reviewed_at
-        source_metadata["operator_approved_by_user_id"] = current_user.id
+    # This approval marker authorizes a later explicit publish action. The
+    # queue action still performs a fresh execution preflight before dispatch.
+    source_metadata["operator_approved_at"] = reviewed_at
+    source_metadata["operator_approved_by_user_id"] = current_user.id
     source_metadata["approval_attempted_at"] = datetime.utcnow().isoformat()
-    if blockers_by_market:
-        source_metadata["approval_blockers"] = blockers_by_market
+    source_metadata["approval_blockers"] = blockers_by_market
     listing.source_metadata = source_metadata
-
-    if blockers_by_market:
-        blocker_lines: list[str] = []
-        for market, blockers in blockers_by_market.items():
-            fix_hint = next(
-                (
-                    str(blocker.get("fix_hint") or blocker.get("message") or "").strip()
-                    for blocker in blockers
-                    if str(blocker.get("fix_hint") or blocker.get("message") or "").strip()
-                ),
-                None,
-            )
-            blocker_lines.append(f"{market}: {fix_hint or (blockers[0].get('message') if blockers else 'preflight blocked')}")
-        create_process_notification(
-            db,
-            user_id=current_user.id,
-            notification_type="listing_approval_blocked",
-            title=f"Listing #{listing.id} blocked by marketplace preflight",
-            message="\n".join(blocker_lines[:5]),
-            href=f"/listings/{listing.id}",
-            metadata_json={
-                "listing_id": listing.id,
-                "approval_blockers": blockers_by_market,
-                "targets": targets,
-            },
-        )
-
-    if publish_ready:
-        listing.status = ListingStatus.ready
-        listing.needs_review = False
-    else:
-        # Keep a prior publication authorization/status intact. For a first
-        # review that is blocked by destination requirements, retain the
-        # existing draft state and record the separate human-review decision.
-        if not source_metadata.get("operator_approved_at") and str(getattr(listing.status, "value", listing.status) or "").lower() not in {"ready", "published", "posted"}:
-            listing.status = ListingStatus.draft
-        listing.needs_review = False
+    listing.status = ListingStatus.ready
+    listing.needs_review = False
     listing.marketplace_data = normalize_marketplace_data(
         {
             **(listing.marketplace_data or {}),
