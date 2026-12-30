@@ -29,6 +29,38 @@ from app.services.sale_detection_service import SaleDetectionService
 from app.services.process_notifications import create_process_notification
 
 router = APIRouter(tags=["storefront"])
+_WHOLESALE_TODAY = (
+    ("B0HQZSMQJR", "ARCCAPTAIN TIG205 Pro Welder"),
+    ("B0H7JCNQS8", "PONEY 165A MIG Welder"),
+    ("B0H7JQJLZW", "PONEY 135A MIG Welder"),
+    ("B0HJYYB7S2", "TP-Link Deco BE65-PoE WiFi 7"),
+    ("B0HBQPRZD8", "GNCC Solar Security Cameras (4-pack)"),
+    ("B0H5B21CRB", "Awgem SF2K Battery Spot Welder"),
+    ("B0H19ZQB78", "CrestWave 1 HP Well Pump"),
+    ("B0H7RKSCNZ", "LAMZU Thorn V2 Gaming Mouse"),
+    ("B0HMRQQ1P4", "Annesburg Bluetooth Record Player"),
+    ("B0HNC736LG", "TESmart 8K Dual Monitor KVM"),
+    ("B0H6J5TFMT", "AV Access 8K KVM Dock"),
+    ("B0HPCSMMXM", "Antec Phantom 360 CPU Cooler"),
+    ("B0H7TBZH4W", "Antec Skeleton Matrix 360 Cooler"),
+    ("B0H3355QWV", "intpw 9-Port Powered USB Hub"),
+    ("B0HCNNBKKK", "intpw 14-in-1 USB-C Hub"),
+    ("B0HGLHH7PL", "intpw 14-in-1 Docking Station"),
+    ("B0H98QDNJF", "N-170 Snow Chains"),
+    ("B0HB9FDQLS", "HKN-130 Snow Chains"),
+    ("B0HFRM4HP4", "Lismava Heated Mat 30 x 60"),
+    ("B0HQZJ8D6F", "Lismava 4-Piece Heated Mat Set"),
+    ("B0HJPL76NM", "OUTSKIRT 47-inch Snow Tube"),
+    ("B0HFQNPFR5", "Golf Simulator Enclosure + Screen"),
+    ("B0H8MZKWWM", "Golf Impact Screen 9.8 x 13 ft"),
+    ("B0H4ZJ3SJ7", "FOGATTI 30,000 BTU RV Heater"),
+    ("B0H5HZX83H", "FOGATTI 2-Burner RV Cooktop"),
+    ("B0GY844VZZ", "FOGATTI 3-Burner RV Cooktop"),
+    ("B0HBVKCM6M", "FOGATTI 22-inch RV Range Hood"),
+    ("B0H43W25FC", "POPFLY Rainfall Shower Panel"),
+    ("B0HMRHBVN3", "72-inch Metal Privacy Screen"),
+    ("B0H6WSH554", "FUTUREHOPE Foam Ottoman"),
+)
 _SLUG = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,78}[a-z0-9])?$")
 _MARKET_HOSTS = {
     "ebay": {"ebay.com", "www.ebay.com", "ebay.co.uk", "www.ebay.co.uk", "ebay.ca", "www.ebay.ca"},
@@ -454,6 +486,91 @@ def get_public_store(store_slug: str, db: Session = Depends(get_db)):
     profile = _profile(db, store_slug)
     user = _require_public_catalog(db, profile)
     return {"store": _profile_public(profile, user), "catalog_url": f"/store/{profile.slug}"}
+
+
+@router.get("/public/stores/{store_slug}/wholesale/today")
+def get_wholesale_today_catalog(store_slug: str, db: Session = Depends(get_db)):
+    """A read-only, exact-ASIN public catalog for same-day wholesale offers."""
+    profile = _profile(db, store_slug)
+    _require_public_catalog(db, profile)
+    rows = db.execute(
+        select(Listing)
+        .options(selectinload(Listing.marketplace_listings))
+        .where(Listing.user_id == profile.user_id, Listing.status != ListingStatus.archived)
+    ).scalars().all()
+    by_asin: dict[str, list[Listing]] = {}
+    for row in rows:
+        metadata = row.source_metadata if isinstance(row.source_metadata, dict) else {}
+        specifics = row.item_specifics if isinstance(row.item_specifics, dict) else {}
+        asin = str(
+            metadata.get("asin")
+            or metadata.get("amazon_match_asin")
+            or specifics.get("ASIN")
+            or specifics.get("asin")
+            or ""
+        ).strip().upper()
+        if asin:
+            by_asin.setdefault(asin, []).append(row)
+
+    products = []
+    missing = []
+    for asin, requested_title in _WHOLESALE_TODAY:
+        candidates = by_asin.get(asin, [])
+        # One existing inventory/listing row per exact ASIN; never synthesize a
+        # row or treat an ASIN-looking title as identity evidence.
+        candidates.sort(key=lambda item: (int(item.quantity or 0) > 0, item.updated_at or item.created_at, item.id), reverse=True)
+        listing = next((item for item in candidates if int(item.quantity or 0) > 0), None)
+        if listing is None:
+            missing.append({"asin": asin, "requested_title": requested_title})
+            continue
+
+        metadata = listing.source_metadata if isinstance(listing.source_metadata, dict) else {}
+        specifics = listing.item_specifics if isinstance(listing.item_specifics, dict) else {}
+        model = next((str(specifics[key]).strip() for key in ("Model Number", "Item model number", "Model", "MPN", "Part Number", "Manufacturer Part Number") if specifics.get(key)), None)
+        # Only source facts explicitly marked as a current Amazon offer count
+        # as verified retail. listing_price and suggested_price can be ETV.
+        retail_value = metadata.get("amazon_current_price")
+        retail_source = str(metadata.get("amazon_price_source") or "").strip().lower()
+        verified_retail = None
+        if retail_value is not None and retail_source in {"amazon_current_offer", "amazon_product_offer"}:
+            try:
+                verified_retail = round(float(retail_value), 2)
+            except (TypeError, ValueError):
+                verified_retail = None
+        etv_value = metadata.get("estimated_tax_value")
+        if etv_value is None:
+            etv_value = metadata.get("vine_imported_etv")
+        try:
+            etv = round(float(etv_value), 2) if etv_value is not None else None
+        except (TypeError, ValueError):
+            etv = None
+        payload = _product_payload(listing, profile, detail=True)
+        public_specifics = {
+            key: value for key, value in (payload.get("specifications") or {}).items()
+            if str(key).strip().lower() not in {"price", "retail price", "estimated tax value", "etv"}
+        }
+        products.append({
+            "asin": asin,
+            "listing_id": listing.id,
+            "title": listing.title or requested_title,
+            "model_number": model,
+            "quantity_available": max(0, int(listing.quantity or 0)),
+            "condition": "Brand New / Unopened",
+            "verified_retail_price": verified_retail,
+            "retail_price_source": "Verified current Amazon offer" if verified_retail is not None else None,
+            "etv_reference_only": etv,
+            "recent_ebay_sold_price": None,
+            "description": listing.description or listing.canonical_description or "",
+            "specifications": public_specifics,
+            "image_urls": payload.get("image_urls", []),
+        })
+    return {
+        "title": "PosterPro — Wholesale Inventory Clearance",
+        "subtitle": "Brand New • Unopened • Available Today",
+        "products": products,
+        "missing": missing,
+        "requested_count": len(_WHOLESALE_TODAY),
+    }
 
 
 @router.get("/public/stores/{store_slug}/listings")

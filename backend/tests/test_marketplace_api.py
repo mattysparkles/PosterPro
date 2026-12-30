@@ -2516,6 +2516,61 @@ async def test_public_storefront_serves_local_vine_catalog_images_without_remote
 
 
 @pytest.mark.anyio
+async def test_wholesale_today_is_exact_asin_read_only_and_never_labels_etv_as_retail(async_client):
+    register = await async_client.post(
+        "/auth/register",
+        json={"full_name": "Wholesale Owner", "email": f"wholesale-{uuid4()}@example.com", "password": "supersecret123"},
+    )
+    assert register.status_code == 201
+    user_id = register.json()["user"]["id"]
+    included_id = seed_bucket_listing(
+        user_id,
+        status=ListingStatus.draft,
+        title="Exact ASIN item",
+        description="Public product details.",
+        listing_price=99.99,
+        estimated_value=99.99,
+        quantity=1,
+        source_type="amazon_vine",
+        source_metadata={"asin": "B0HJYYB7S2", "estimated_tax_value": 99.99},
+        item_specifics={"Model Number": "BE65-PoE", "Private Note": "Never expose", "Price": "$99.99"},
+        purchase_cost=12.34,
+        min_acceptable_offer=70.00,
+    )
+    # An ASIN embedded in a title is not identity evidence and must not be
+    # substituted for the exact source metadata match.
+    seed_bucket_listing(user_id, title="B0HQZSMQJR unrelated title", quantity=1)
+    db = database_module.SessionLocal()
+    db.add(StorefrontProfile(user_id=user_id, slug="carriescloset", store_name="Carrie's Closet", enabled=True))
+    db.commit()
+    db.close()
+
+    response = await async_client.get("/public/stores/carriescloset/wholesale/today")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["title"] == "PosterPro — Wholesale Inventory Clearance"
+    assert payload["products"][0]["asin"] == "B0HJYYB7S2"
+    assert payload["products"][0]["listing_id"] == included_id
+    assert payload["products"][0]["verified_retail_price"] is None
+    assert payload["products"][0]["etv_reference_only"] == 99.99
+    assert payload["products"][0]["recent_ebay_sold_price"] is None
+    assert payload["products"][0]["model_number"] == "BE65-PoE"
+    assert "Private Note" not in payload["products"][0]["specifications"]
+    assert "Price" not in payload["products"][0]["specifications"]
+    assert "purchase_cost" not in payload["products"][0]
+    assert "min_acceptable_offer" not in payload["products"][0]
+    assert all(item["asin"] != "B0HQZSMQJR" for item in payload["products"])
+    db = database_module.SessionLocal()
+    try:
+        unchanged = db.get(Listing, included_id)
+        assert unchanged.status == ListingStatus.draft
+        assert unchanged.quantity == 1
+        assert unchanged.storefront_catalog_visible is False
+    finally:
+        db.close()
+
+
+@pytest.mark.anyio
 async def test_storefront_settings_are_tenant_scoped_and_provider_secrets_redacted(async_client):
     first = await async_client.post("/auth/register", json={"full_name": "Payments A", "email": f"pay-a-{uuid4()}@example.com", "password": "supersecret123"})
     assert first.status_code == 201
