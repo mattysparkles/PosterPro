@@ -942,6 +942,38 @@ def test_legacy_queued_preflight_error_does_not_become_listing_attention(db_sess
     assert result["attention_required"] is False
 
 
+def test_machine_owned_vine_source_noise_stays_processing_for_automatic_rewrite(db_session):
+    user = User(email="readiness-vine-noise-repair@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id, status=ListingStatus.PROCESSED, source_type="amazon_vine",
+        processing_state="needs_attention", needs_review=True,
+        processing_blocking_reason="Description contains source-page policy or navigation text",
+        title="Acme rechargeable work light model W40",
+        description=(
+            "Acme W40 rechargeable work light with an adjustable stand and battery. "
+            "Useful for workshop and emergency lighting.\n"
+            "• Add to Cart logShoppableMetrics(\"module-5\", true)"
+        ),
+        category_id="123", category_suggestion="Home > Lighting", condition="New",
+        listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
+        condition_data={"condition_bucket":"new", "operator_review_required":False},
+        marketplace_data={"targets":["ebay"]},
+        source_metadata={
+            "asin":"B0W40TEST",
+            "amazon_product_facts":{"brand":"Acme", "model":"W40", "feature_bullets":["Rechargeable work light with adjustable stand"]},
+            "category_validation":{"status":"valid_local", "category_id":"123", "full_path":"Home > Lighting"},
+        },
+    )
+
+    result = canonical_listing_readiness(listing)
+
+    assert result["queue"] == "PROCESSING"
+    assert result["attention_required"] is False
+    assert result["processing_complete"] is False
+
+
 def test_failed_ebay_does_not_hide_other_preflight_passed_destination(db_session):
     user = User(email="readiness-independent-destinations@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(

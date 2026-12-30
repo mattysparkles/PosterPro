@@ -964,14 +964,26 @@ def canonical_listing_readiness(
     if description_quality.get("has_source_noise"):
         blockers.append("Description contains source-page policy or navigation text")
     source_facts = source_metadata.get("amazon_product_facts") if isinstance(source_metadata.get("amazon_product_facts"), dict) else source_metadata.get("source_facts")
+    recovery_metadata = source_metadata.get("recovery") if isinstance(source_metadata.get("recovery"), dict) else {}
+    operator_locked_description_fields = {str(value).strip().lower() for value in (recovery_metadata.get("operator_locked_fields") or []) if str(value).strip()}
+    description_is_operator_owned = bool(operator_locked_description_fields & {"description", "canonical_description"})
+    if (
+        source_type_value == "amazon_vine"
+        and description_quality.get("has_source_noise")
+        and isinstance(source_facts, dict)
+        and not description_is_operator_owned
+    ):
+        # Scraped source-page UI is machine-owned copy debt. The scheduled
+        # Vine quality repair regenerates it from verified facts; leave the
+        # row in Processing while that repair is pending instead of making
+        # the operator clean up PosterPro's imported text.
+        machine_description_pending = True
     source_fact_count = 0
     source_facts_covered = 0
     if source_type_value == "amazon_vine":
         description_generation = source_metadata.get("vine_description_generation") if isinstance(source_metadata.get("vine_description_generation"), dict) else {}
         if str((source_metadata.get("codex_revenue_recovery") or {}).get("source") or "").lower() == "codex_revenue_recovery" and str(description_generation.get("source") or "").lower() not in {"openai", "codex_revenue_recovery"}:
             description_generation = source_metadata.get("codex_revenue_recovery") or description_generation
-        operator_locked = {str(value).strip().lower() for value in ((source_metadata.get("recovery") or {}).get("operator_locked_fields") or []) if str(value).strip()} if isinstance(source_metadata.get("recovery"), dict) else set()
-        description_is_operator_owned = "description" in operator_locked or "canonical_description" in operator_locked
         # Vine source prose is evidence, never finished marketplace copy. A
         # row is reviewable only after the configured AI rewrite has produced
         # an original description, unless the operator explicitly supplied it.
@@ -985,6 +997,7 @@ def canonical_listing_readiness(
         # contract as a successful provider rewrite.
         if isinstance(source_facts, dict) and description_generation and not description_is_operator_owned and description_generation.get("source") not in {"openai", "codex_revenue_recovery"}:
             blockers.append("AI rewrite of verified Amazon facts is required before this Vine listing can reach review")
+            machine_description_pending = True
     # Vine descriptions must be original buyer-facing copy, not a lightly
     # reformatted copy of Amazon bullets/product prose.  Marketplace
     # preflight already enforced this at publish time, but it was not part of
@@ -1016,6 +1029,8 @@ def canonical_listing_readiness(
                 break
         if copied_prose:
             blockers.append("Vine description reproduces source prose and must be rewritten before publishing")
+            if not description_is_operator_owned:
+                machine_description_pending = True
         elif generation_source_for_blocker == "codex_revenue_recovery":
             # Remove only an old persisted detector message after the current
             # description has passed the independent detector above. This is
@@ -1542,6 +1557,7 @@ def canonical_listing_readiness(
         reason for reason in blockers
         if (
             (machine_pricing_pending and "evidence-backed pricing research" in str(reason).lower())
+            or (machine_description_pending and any(token in str(reason).lower() for token in ("description", "source prose", "ai rewrite")))
         )
     }
     # ``blockers`` intentionally includes destination-specific failures for
