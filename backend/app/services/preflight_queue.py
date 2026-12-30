@@ -67,11 +67,24 @@ def queue_listing_marketplace_preflight(listing_id: int, marketplace: str, *, re
                 checked = checked.astimezone(UTC).replace(tzinfo=None)
         except (TypeError, ValueError):
             pass
-        current_cache = (
+        exact_payload_cache = (
             bool(cached.get("execution_payload_hash"))
             and cached.get("execution_payload_hash") == fingerprint
-            and checked is not None
-            and datetime.now(UTC).replace(tzinfo=None) - checked <= PREFLIGHT_QUEUE_TTL
+        )
+        preparation_passed = (
+            str(cached.get("preparation_status") or cached.get("status") or "").strip().lower()
+            in {"ready", "ready_with_warnings", "published"}
+            and not (cached.get("preparation_blockers") or cached.get("blockers") or [])
+        )
+        current_cache = exact_payload_cache and (
+            # A successful product check belongs to this exact serialized
+            # listing payload. Keep it reusable until that payload changes;
+            # live account/policy conditions are checked again by Publish.
+            preparation_passed
+            or (
+                checked is not None
+                and datetime.now(UTC).replace(tzinfo=None) - checked <= PREFLIGHT_QUEUE_TTL
+            )
         )
         if current_cache:
             return {"queued": False, "status": "already_current"}

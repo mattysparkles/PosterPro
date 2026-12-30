@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 
 from app.models.enums import ListingStatus
 from app.models.models import Listing, User
@@ -78,6 +79,69 @@ def test_preflight_sweep_deduplicates_unchanged_current_preflight(db_session, mo
     result = tasks.sweep_legacy_listing_preflights_task(batch_size=10)
     assert result["queued"] == 0
     assert dispatched == []
+
+
+def test_successful_exact_payload_preflight_is_not_rescheduled_after_ttl(db_session, monkeypatch):
+    user = User(email="preflight-success-persistent@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id, status=ListingStatus.draft, source_type="amazon_vine",
+        processing_state="processed", title="Acme compact travel lantern model L40",
+        description="Compact travel lantern, model L40, with verified product details and included components.",
+        listing_price=29.99, quantity=1, custom_labels=[], marketplace_data={"targets":["ebay"]},
+    )
+    db_session.add(listing)
+    db_session.commit()
+    fingerprint = preflight_queue.publication_payload_hash(listing, "ebay")
+    listing.marketplace_data = {"targets":["ebay"], "marketplace_preflight":{"by_marketplace":{"ebay":{
+        "execution_payload_hash":fingerprint,
+        "last_checked_at":(datetime.now(UTC) - timedelta(days=4)).isoformat(),
+        "status":"ready_with_warnings", "preparation_status":"ready_with_warnings",
+        "blockers":[], "preparation_blockers":[],
+    }}}}
+    db_session.commit()
+    dispatched = []
+    monkeypatch.setattr(tasks, "refresh_listing_marketplace_preflight_task", SimpleNamespace(apply_async=lambda *args, **kwargs: dispatched.append((args, kwargs))))
+
+    result = preflight_queue.queue_listing_marketplace_preflight(listing.id, "ebay", reason="scheduled_sweep")
+
+    assert result["status"] == "already_current"
+    assert dispatched == []
+
+
+def test_second_edit_replaces_pending_preflight_fingerprint(db_session, monkeypatch):
+    user = User(email="preflight-latest-edit-only@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id, status=ListingStatus.draft, source_type="amazon_vine",
+        processing_state="processed", title="Acme compact travel lantern model L40",
+        description="Compact travel lantern, model L40, with verified product details and included components.",
+        listing_price=29.99, quantity=1, custom_labels=[], marketplace_data={"targets":["ebay"]},
+    )
+    db_session.add(listing)
+    db_session.commit()
+    dispatched = []
+    monkeypatch.setattr(tasks, "refresh_listing_marketplace_preflight_task", SimpleNamespace(apply_async=lambda *args, **kwargs: dispatched.append((args, kwargs))))
+
+    listing.title = "Acme compact travel lantern model L41"
+    db_session.commit()
+    first = preflight_queue.queue_listing_marketplace_preflight(listing.id, "ebay", reason="first_edit")
+    db_session.expire_all()
+    listing = db_session.get(Listing, listing.id)
+    listing.title = "Acme compact travel lantern model L42"
+    db_session.commit()
+    second = preflight_queue.queue_listing_marketplace_preflight(listing.id, "ebay", reason="second_edit")
+
+    db_session.expire_all()
+    saved = db_session.get(Listing, listing.id)
+    job = saved.marketplace_data["marketplace_preflight_jobs"]["by_marketplace"]["ebay"]
+    latest_fingerprint = preflight_queue.publication_payload_hash(saved, "ebay")
+    assert first["queued"] is True and second["queued"] is True
+    assert len(dispatched) == 2
+    assert job["fingerprint"] == latest_fingerprint
+    assert dispatched[-1][1]["task_id"].endswith(latest_fingerprint[:24])
 
 
 def test_legacy_queued_preflight_is_redelivered_to_isolated_queue(db_session, monkeypatch):

@@ -7,7 +7,7 @@ import pytest
 from app.core import database as database_module
 from app.models.enums import EbayPublishStatus, ListingStatus
 from app.models.models import Listing
-from app.services.canonical_readiness import canonical_listing_readiness, resolve_authoritative_listing_price, _product_preflight_pass, _fresh_preflight_pass
+from app.services.canonical_readiness import canonical_listing_readiness, resolve_authoritative_listing_price, _product_preflight_pass, _fresh_preflight_pass, _preflight_recent
 
 
 def _listing(user_id: int, **kwargs) -> Listing:
@@ -291,7 +291,7 @@ def test_authoritative_price_resolver_uses_sell_price_fields_not_acquisition_val
     })) is None
 
 
-def test_preflight_product_validation_survives_24_hours_but_execution_freshness_does_not():
+def test_preflight_validation_remains_current_until_payload_changes():
     from app.services.marketplace_field_mapper import build_marketplace_payload
     from app.services.marketplace_preflight import compute_payload_hash
 
@@ -305,7 +305,8 @@ def test_preflight_product_validation_survives_24_hours_but_execution_freshness_
         "blockers": [],
     }
     assert _product_preflight_pass(result, listing, "ebay") is True
-    assert _fresh_preflight_pass(result, listing, "ebay") is False
+    assert _preflight_recent(result, listing) is True
+    assert _fresh_preflight_pass(result, listing, "ebay") is False  # this fixture omits live eBay policy evidence
     listing.title = "Materially changed title"
     assert _product_preflight_pass(result, listing, "ebay") is False
 

@@ -57,12 +57,9 @@ _TRUSTED_PRICE_PROVENANCE = {
     "operator", "operator_set", "asin_matched_amazon_offer",
 }
 
-_PREFLIGHT_TTL = timedelta(hours=24)
-
-
 def _preflight_payload_matches(row: Any, listing: Any) -> bool:
     """Whether persisted validation belongs to this destination payload."""
-    if not isinstance(row, dict) or bool(row.get("stale")):
+    if not isinstance(row, dict):
         return False
     stored_hash = str(row.get("execution_payload_hash") or "").strip()
     if not stored_hash:
@@ -82,23 +79,14 @@ def _preflight_payload_matches(row: Any, listing: Any) -> bool:
 
 
 def _preflight_recent(row: Any, listing: Any) -> bool:
-    """Whether a result is recent enough for time-sensitive execution checks."""
-    if not _preflight_payload_matches(row, listing):
-        return False
-    raw_checked = row.get("last_checked_at")
-    if isinstance(raw_checked, datetime):
-        checked = raw_checked
-    else:
-        try:
-            checked = datetime.fromisoformat(str(raw_checked or "").replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            return False
-    if checked.tzinfo is not None:
-        checked = checked.astimezone(UTC).replace(tzinfo=None)
-    age = datetime.now(UTC).replace(tzinfo=None) - checked
-    if age < timedelta(seconds=-5) or age > _PREFLIGHT_TTL:
-        return False
-    return True
+    """Whether validation still belongs to the exact current payload.
+
+    Time based expiry was causing a passing preflight to disappear from review
+    and schedule repeatedly despite no listing changes. Publication endpoints
+    run a live check immediately before submitting, so cached validation stays
+    usable until a publication payload field changes.
+    """
+    return _preflight_payload_matches(row, listing)
 
 
 def _product_preflight_pass(row: Any, listing: Any, marketplace: str | None = None) -> bool:
@@ -1280,8 +1268,6 @@ def canonical_listing_readiness(
         # A provider outage or rejected AI response is still PosterPro work;
         # never expose the deterministic fallback as a finished review draft.
         processing_complete = False
-    if machine_preflight_pending and processing_state not in {"failed", "error"} and not destination_remote_live:
-        processing_complete = False
     # Historical Google recovery rows can retain the legacy PROCESSED status
     # while a durable queued stage is waiting to resume. The explicit worker
     # stage is newer evidence than that legacy status; keep the row in
@@ -1305,19 +1291,21 @@ def canonical_listing_readiness(
         not processing_complete
         and getattr(listing, "needs_review", False)
         and processing_state == "queued"
-        and product_preflight_ready
+        and str(getattr(listing, "processing_stage", None) or "").strip().lower() not in active_stages
         and (not getattr(listing, "processing_blocking_reason", None) or persisted_destination_blocker)
+        and not machine_pricing_pending
+        and not machine_description_pending
+        and not live_processing_lease
     ):
-        # ``queued`` is the ORM/database default on older completed drafts;
-        # a fresh successful preflight plus the durable review marker proves
-        # that this row is awaiting the operator, not still in enrichment.
+        # Legacy completed drafts can retain the ORM's ``queued`` default.
+        # A durable operator-review marker with no active enrichment stage is
+        # enough to classify them; marketplace preflight is independent work.
         processing_complete = True
     if (
         not processing_complete
         and getattr(listing, "needs_review", False)
         and (not getattr(listing, "processing_blocking_reason", None) or persisted_destination_blocker)
         and not machine_pricing_pending
-        and not machine_preflight_pending
         and processing_state not in {"processing", "pending", "queued", "enriching", "source_enrichment", "image_enrichment", "category_resolution", "title_generation", "description_generation", "quality_validation"}
     ):
         # Older completed drafts did not persist a processing_state.  The
@@ -1404,6 +1392,8 @@ def canonical_listing_readiness(
         next_retry_at_for_processing is not None
         and next_retry_at_for_processing > datetime.now(UTC).replace(tzinfo=None)
     )
+    if scheduled_source_retry and processing_state in {"retry", "needs_attention", "blocked"}:
+        transient_processing = True
     if processing_state == "retry" and not scheduled_source_retry and not live_processing_lease:
         transient_processing = False
     transient_processing = transient_processing or correction_job_pending
@@ -1419,12 +1409,6 @@ def canonical_listing_readiness(
     )
     transient_processing = transient_processing or (
         machine_description_pending
-        and not destination_remote_live
-        and not processing_complete
-        and not non_retryable_preflight_blocker
-    )
-    transient_processing = transient_processing or (
-        machine_preflight_pending
         and not destination_remote_live
         and not processing_complete
         and not non_retryable_preflight_blocker
@@ -1450,7 +1434,7 @@ def canonical_listing_readiness(
         next_retry is not None and next_retry > now
         and processing_state in {"retry", "needs_attention", "blocked"}
     )
-    active = queued_preflight_active or processing_state in {"processing", "enriching", "source_enrichment", "image_enrichment", "category_resolution", "title_generation", "description_generation", "quality_validation"}
+    active = processing_state in {"processing", "enriching", "source_enrichment", "image_enrichment", "category_resolution", "title_generation", "description_generation", "quality_validation"}
     stalled = bool(transient_processing and not queued and not retrying and not active)
     if processing_state in {"processing", "enriching", "source_enrichment", "image_enrichment", "category_resolution", "title_generation", "description_generation", "quality_validation"} and (not lease_expires or lease_expires < now):
         stalled = True
@@ -1474,7 +1458,6 @@ def canonical_listing_readiness(
         reason for reason in blockers
         if (
             (machine_pricing_pending and "evidence-backed pricing research" in str(reason).lower())
-            or (machine_preflight_pending and "every selected marketplace must pass current preflight" in str(reason).lower())
         )
     }
     # ``blockers`` intentionally includes destination-specific failures for
@@ -1500,21 +1483,12 @@ def canonical_listing_readiness(
     attention = (
         (missing_valid_price and not is_amazon_vine)
         or processing_state in {"failed", "error"}
-        or human_destination_blocker
-        or non_retryable_preflight_blocker
-        or supplemental_destination_failure
         or explicit_data_actions
         or (transient_processing and has_exhausted_human_blocker and bool(actionable_blockers))
         # A background preflight refresh must not hide separate, actionable
         # product defects (for example an unverified category or missing
         # identity fields). With no concrete blocker, pending preflight stays
         # in Processing and never asks the operator to rerun it.
-        or (
-            destination_preflight_pending
-            and processing_state not in auto_work_states
-            and not scheduled_retry_for_preflight
-            and bool(actionable_blockers)
-        )
         or (not transient_processing and bool(actionable_blockers))
     )
     # A listing cannot be publishable while enrichment/processing is still in
@@ -1594,11 +1568,21 @@ def canonical_listing_readiness(
         and has_reviewable_vine_image
         and canonical_product_complete
         and vine_review_terminal
-        and not scheduled_retry_for_preflight
-        and not queued_preflight_active
         and not live_processing_lease
     )
-    human_review_ready = vine_human_review_ready or canonical_review_ready
+    # Operator approval is the product-review handoff. Missing, stale, failed,
+    # or queued destination preflight must not hide a completed product from
+    # that queue; publish actions still use canonical_publish_ready and their
+    # own current destination checks.
+    human_review_ready = bool(
+        vine_human_review_ready
+        or (
+            processing_complete
+            and canonical_product_complete
+            and not destination_remote_live
+            and not attention
+        )
+    )
     publication_price_missing = resolve_authoritative_listing_price(listing) is None
     canonical_publish_ready = canonical_review_ready and not review_shipping_setup_required and not publication_price_missing
     destination_rows = preflight_rows if isinstance(preflight_rows, dict) else {}
@@ -1666,7 +1650,6 @@ def canonical_listing_readiness(
         else "PROCESSING" if (
             transient_processing and not stalled and not attention
             or (machine_only_blockers and not attention)
-            or (machine_preflight_pending and not attention)
         )
         else "READY" if (listing_status == "ready" and bool(source_metadata.get("operator_approved_at")) and canonical_publish_ready)
         else "NEEDS_REVIEW" if (human_review_ready and not destination_remote_live)

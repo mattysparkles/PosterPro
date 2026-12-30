@@ -87,7 +87,7 @@ def test_canonical_readiness_reuses_precomputed_shipping_profile(db_session, mon
     assert actual == expected
 
 
-def test_legacy_ebay_image_submission_gate_keeps_vine_out_of_ready_for_approval(db_session):
+def test_legacy_ebay_image_submission_gate_does_not_block_human_approval(db_session):
     user = User(email="readiness-vine-ebay-image-gate@example.com")
     db_session.add(user)
     db_session.flush()
@@ -160,8 +160,8 @@ def test_legacy_ebay_image_submission_gate_keeps_vine_out_of_ready_for_approval(
 
     result = canonical_listing_readiness(listing, marketplace="ebay")
 
-    assert result["queue"] == "NEEDS_ATTENTION"
-    assert result["review_required"] is False
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["review_required"] is True
     assert result["publishable"] is False
     assert result["destination_publishable"] is False
     assert any("image redistribution authorization" in str(reason).lower() for reason in result["destination_blocking_reasons"])
@@ -271,7 +271,7 @@ def test_completed_vine_is_reviewable_without_fresh_marketplace_preflight(db_ses
     assert result["processing"]["active"] is False
 
 
-def test_recent_durable_preflight_job_keeps_vine_in_processing(db_session):
+def test_recent_durable_preflight_job_does_not_hide_vine_approval(db_session):
     user = User(email="vine-active-preflight-processing@example.com")
     db_session.add(user)
     db_session.flush()
@@ -306,8 +306,8 @@ def test_recent_durable_preflight_job_keeps_vine_in_processing(db_session):
 
     result = canonical_listing_readiness(listing)
 
-    assert result["queue"] == "PROCESSING", {key: result.get(key) for key in ("canonical_product_complete", "human_review_ready", "blocking_reasons", "canonical_blocking_reasons", "destination_blocking_reasons", "attention_required", "processing", "queue")}
-    assert result["human_review_ready"] is False
+    assert result["queue"] == "NEEDS_REVIEW", {key: result.get(key) for key in ("canonical_product_complete", "human_review_ready", "blocking_reasons", "canonical_blocking_reasons", "destination_blocking_reasons", "attention_required", "processing", "queue")}
+    assert result["human_review_ready"] is True
 
 
 def _preflight(status="ready", blockers=None, *, category_id="123", **extra):
@@ -495,7 +495,7 @@ def test_complete_import_with_missing_preflight_waits_for_automatic_check_withou
     assert not any("run a fresh marketplace preflight" in reason.lower() for reason in result["blocking_reasons"])
 
 
-def test_queued_destination_preflight_is_processing_not_attention(db_session):
+def test_queued_destination_preflight_does_not_hide_human_approval(db_session):
     user = User(email="readiness-queued-preflight@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="amazon_vine", processing_state="complete", needs_review=True,
@@ -507,10 +507,10 @@ def test_queued_destination_preflight_is_processing_not_attention(db_session):
         marketplace_data={"targets": ["ebay"], "marketplace_preflight_jobs": {"by_marketplace": {"ebay": {"status": "queued", "queued_at": datetime.now(UTC).isoformat()}}}},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "PROCESSING"
-    assert result["processing"]["active"] is True
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["processing"]["active"] is False
     assert result["destination_preflight_pending"] is True
-    assert result["review_required"] is False
+    assert result["review_required"] is True
     assert not any("preflight" in str(reason).lower() for reason in result["blocking_reasons"])
 
 
@@ -801,6 +801,34 @@ def test_vine_missing_price_is_attention_with_simple_set_price_action(db_session
     assert not any("unsupported estimate" in str(reason).lower() or "pricing research" in str(reason).lower() for reason in result["blocking_reasons"])
 
 
+def test_queued_preflight_does_not_hide_completed_vine_from_approval_queue(db_session):
+    user = User(email="readiness-review-independent-of-preflight@example.com")
+    db_session.add(user)
+    db_session.flush()
+    listing = Listing(
+        user_id=user.id, status=ListingStatus.PROCESSED, source_type="amazon_vine",
+        processing_state="queued", needs_review=True,
+        title="Acme stainless steel kitchen organizer model KX204",
+        description="A stainless steel kitchen organizer, model KX204, with a removable tray and stable base.",
+        category_id="123", category_suggestion="Home > Kitchen Storage", condition="New",
+        listing_images=[{"storage_path":"/media/item.jpg", "operator_state":"approved", "role":"primary"}],
+        condition_data={"condition_bucket":"new", "operator_review_required":False},
+        marketplace_data={
+            "targets":["ebay"],
+            "marketplace_preflight_jobs":{"by_marketplace":{"ebay":{
+                "status":"queued", "queued_at":datetime.now(UTC).isoformat(), "fingerprint":"pending",
+            }}},
+        },
+        source_metadata={"category_validation":{"status":"valid_local", "category_id":"123", "full_path":"Home > Kitchen Storage"}},
+    )
+    result = canonical_listing_readiness(listing)
+
+    assert result["destination_preflight_pending"] is True
+    assert result["human_review_ready"] is True
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["publishable"] is False
+
+
 def test_failed_ebay_does_not_hide_other_preflight_passed_destination(db_session):
     user = User(email="readiness-independent-destinations@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
@@ -843,7 +871,7 @@ def test_vine_without_selected_destination_remains_human_reviewable(db_session):
     assert any("select an intended marketplace" in reason.lower() for reason in result["blocking_reasons"])
 
 
-def test_under_25_cached_ebay_seller_paid_shipping_is_not_reviewable(db_session):
+def test_under_25_cached_ebay_seller_paid_shipping_does_not_block_human_review(db_session):
     user = User(email="readiness-under25-seller-paid@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, processing_state="complete", needs_review=True,
@@ -858,8 +886,8 @@ def test_under_25_cached_ebay_seller_paid_shipping_is_not_reviewable(db_session)
         }})}}},
     )
     result = canonical_listing_readiness(listing)
-    assert result["queue"] == "NEEDS_ATTENTION"
-    assert result["human_review_ready"] is False
+    assert result["queue"] == "NEEDS_REVIEW"
+    assert result["human_review_ready"] is True
 
 
 def test_route_does_not_treat_stale_preflight_error_as_active_processing():
@@ -963,7 +991,7 @@ def test_fresh_passing_destination_is_required_for_needs_review(db_session):
     assert result["reviewable_destinations"] == ["ebay"]
 
 
-def test_stale_facebook_session_block_keeps_listing_out_of_ready_for_approval(db_session):
+def test_stale_facebook_session_block_does_not_hide_review_queue(db_session):
     user = User(email="readiness-facebook-session-expired@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, processing_state="complete", status="PUBLISHED", ebay_listing_id="source-ebay-123", needs_review=True,
@@ -980,14 +1008,14 @@ def test_stale_facebook_session_block_keeps_listing_out_of_ready_for_approval(db
     )
     _stamp_current_preflight(listing)
     result = canonical_listing_readiness(listing, marketplace="facebook")
-    assert result["review_required"] is False
+    assert result["review_required"] is True
     assert result["reviewable_destinations"] == ["facebook"]
     assert result["remote_live"] is True
     assert result["destination_remote_live"] is False
-    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["queue"] == "NEEDS_REVIEW"
     assert canonical_listing_readiness(listing)["queue"] == "PUBLISHED"
     assert _compute_listing_bucket(listing, {"source-ebay-123"}) == "published"
-    assert _compute_listing_bucket(listing, {"source-ebay-123"}, marketplace="facebook") == "needs_attention"
+    assert _compute_listing_bucket(listing, {"source-ebay-123"}, marketplace="facebook") == "review"
     assert _matches_marketplace_filter(listing, "facebook", {"source-ebay-123"}) is True
     unrelated = Listing(ebay_listing_id="source-ebay-elsewhere")
     assert _matches_marketplace_filter(unrelated, "facebook", set()) is False
@@ -1186,7 +1214,7 @@ def test_recovery_placeholder_title_cannot_reach_needs_review(db_session):
     assert any("generic" in reason.lower() for reason in result["blocking_reasons"])
 
 
-def test_needs_review_marker_cannot_override_destination_preflight_blocker(db_session):
+def test_destination_preflight_blocker_does_not_remove_review_marker(db_session):
     user = User(email="readiness-review-destination-blocker@example.com"); db_session.add(user); db_session.flush()
     listing = Listing(
         user_id=user.id, source_type="intake_head_slate", processing_state="complete", needs_review=True,
@@ -1198,8 +1226,10 @@ def test_needs_review_marker_cannot_override_destination_preflight_blocker(db_se
         }}},
     )
     result = canonical_listing_readiness(listing, marketplace="ebay")
-    assert result["queue"] == "NEEDS_ATTENTION"
+    assert result["queue"] == "PROCESSING"
     assert result["publishable"] is False
+    assert any("pricing research" in str(reason).lower() for reason in result["blocking_reasons"])
+    assert not any("preflight" in str(reason).lower() for reason in result["blocking_reasons"])
 
 
 def test_retry_with_generic_identity_blocker_remains_attention(db_session):

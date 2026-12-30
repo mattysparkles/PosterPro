@@ -3367,7 +3367,21 @@ def update_listing(
             raise HTTPException(status_code=409, detail="This listing changed after it was opened. Reload the saved listing before applying your correction.")
     original_source_metadata = dict(listing.source_metadata or {}) if isinstance(listing.source_metadata, dict) else {}
     before = {field: getattr(listing, field, None) for field in ("title", "description", "canonical_description", "marketplace_descriptions", "listing_price", "suggested_price", "quantity", "condition", "category_id", "category_suggestion", "item_specifics", "image_urls", "marketplace_data", "platform_quantities", "custom_labels", "source_metadata")}
-    ebay_fingerprint_before = publication_payload_hash(listing, "ebay")
+    prior_marketplace_data = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
+    prior_preflight = prior_marketplace_data.get("marketplace_preflight") if isinstance(prior_marketplace_data.get("marketplace_preflight"), dict) else {}
+    prior_preflight_rows = prior_preflight.get("by_marketplace") if isinstance(prior_preflight.get("by_marketplace"), dict) else {}
+    preflight_markets = {
+        str(value).strip().lower()
+        for value in (prior_marketplace_data.get("targets") or [])
+        if str(value).strip()
+    }
+    preflight_markets.update(str(value).strip().lower() for value in prior_preflight_rows if str(value).strip())
+    if not preflight_markets:
+        preflight_markets.add("ebay")
+    preflight_fingerprints_before = {
+        market: publication_payload_hash(listing, market)
+        for market in preflight_markets
+    }
     direct_updates = payload.model_dump(
         exclude_none=True,
         exclude={"quantity", "platform_quantities", "custom_labels", "marketplace_data", "marketplace_descriptions", "target_marketplaces", "expected_updated_at"},
@@ -3486,10 +3500,26 @@ def update_listing(
     if payload.sale_price is not None:
         listing.sold_at = datetime.utcnow()
         ProfitService().update_profit_on_sale_event(listing, "ebay")
-    ebay_fingerprint_after = publication_payload_hash(listing, "ebay")
-    ebay_inputs_changed = bool(ebay_fingerprint_before and ebay_fingerprint_after and ebay_fingerprint_before != ebay_fingerprint_after)
-    if ebay_inputs_changed:
-        invalidate_marketplace_preflight(listing, "ebay")
+    current_marketplace_data = listing.marketplace_data if isinstance(listing.marketplace_data, dict) else {}
+    current_preflight = current_marketplace_data.get("marketplace_preflight") if isinstance(current_marketplace_data.get("marketplace_preflight"), dict) else {}
+    current_preflight_rows = current_preflight.get("by_marketplace") if isinstance(current_preflight.get("by_marketplace"), dict) else {}
+    preflight_markets.update(
+        str(value).strip().lower()
+        for value in (current_marketplace_data.get("targets") or [])
+        if str(value).strip()
+    )
+    preflight_markets.update(str(value).strip().lower() for value in current_preflight_rows if str(value).strip())
+    preflight_fingerprints_after = {
+        market: publication_payload_hash(listing, market)
+        for market in preflight_markets
+    }
+    changed_preflight_markets = [
+        market for market in preflight_markets
+        if preflight_fingerprints_after.get(market)
+        and preflight_fingerprints_before.get(market) != preflight_fingerprints_after[market]
+    ]
+    for market in changed_preflight_markets:
+        invalidate_marketplace_preflight(listing, market)
     changed_fields = [field for field in before if before[field] != getattr(listing, field, None)]
     if changed_fields or payload.quantity is not None or payload.platform_quantities is not None:
         md = dict(listing.marketplace_data or {})
@@ -3523,11 +3553,11 @@ def update_listing(
         db.rollback()
         raise HTTPException(status_code=409, detail="This listing changed while it was being saved. Reload it before applying your correction.") from exc
     db.refresh(listing)
-    if ebay_inputs_changed:
+    for market in changed_preflight_markets:
         background_tasks.add_task(
             queue_listing_marketplace_preflight,
             listing.id,
-            "ebay",
+            market,
             reason="operator_changed_publication_inputs",
         )
     return _serialize_listing_response(listing)
@@ -3559,11 +3589,7 @@ def refresh_listing_readiness(
     # Review is a product-preparation handoff. Account/session and expiring
     # execution checks are refreshed again at Publish time and must not remove
     # a complete destination from Needs Review.
-    reviewable = bool(
-        canonical.get("review_required")
-        and preparation_status in {"ready", "ready_with_warnings"}
-        and not preparation_blockers
-    )
+    reviewable = bool(canonical.get("review_required"))
     marketplace_data = dict(listing.marketplace_data or {}) if isinstance(listing.marketplace_data, dict) else {}
     workflow_root = dict(marketplace_data.get("destination_workflow") or {}) if isinstance(marketplace_data.get("destination_workflow"), dict) else {}
     workflow_rows = dict(workflow_root.get("by_marketplace") or {}) if isinstance(workflow_root.get("by_marketplace"), dict) else {}
@@ -3631,15 +3657,22 @@ def update_marketplace_description(
     if not listing:
         raise HTTPException(status_code=404, detail="Listing not found")
     ensure_user_owns_resource(current_user, listing.user_id)
+    fingerprint_before = publication_payload_hash(listing, market)
     variants = dict(listing.marketplace_descriptions or {}) if isinstance(listing.marketplace_descriptions, dict) else {}
     variants[market] = text
     provenance = dict(variants.get("_provenance") or {}) if isinstance(variants.get("_provenance"), dict) else {}
     provenance[market] = "operator_edited" if payload.provenance != "generated" else "generated"
     variants["_provenance"] = provenance
     listing.marketplace_descriptions = variants
+    fingerprint_after = publication_payload_hash(listing, market)
+    payload_changed = bool(fingerprint_before and fingerprint_after and fingerprint_before != fingerprint_after)
+    if payload_changed:
+        invalidate_marketplace_preflight(listing, market)
     db.add(listing)
     db.commit()
     db.refresh(listing)
+    if payload_changed:
+        queue_listing_marketplace_preflight(listing.id, market, reason="operator_changed_publication_inputs")
     return _serialize_listing_response(listing)
 
 
