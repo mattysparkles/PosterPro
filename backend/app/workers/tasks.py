@@ -1744,7 +1744,7 @@ def resume_product_research_backlog_task(self, user_id: int | None = None, limit
 
 
 @celery_app.task(name="research_google_intake_pricing", bind=True, max_retries=None)
-def research_google_intake_pricing_task(self, limit: int = 5, dry_run: bool = False) -> dict[str, Any]:
+def research_google_intake_pricing_task(self, limit: int = 5, dry_run: bool = False, comprehensive: bool = False) -> dict[str, Any]:
     """Attach bounded, read-only eBay asking evidence to timeline drafts.
 
     This task deliberately does not write a suggested/listing price or promote
@@ -1753,6 +1753,9 @@ def research_google_intake_pricing_task(self, limit: int = 5, dry_run: bool = Fa
     db = SessionLocal()
     now = datetime.now(UTC).replace(tzinfo=None)
     try:
+        if comprehensive:
+            from app.services.external_pricing_research import resume_timeline_research
+            return resume_timeline_research(db, limit=limit, dry_run=dry_run)
         candidates = db.execute(
             select(Listing).where(
                 Listing.source_type == "intake_head_slate",

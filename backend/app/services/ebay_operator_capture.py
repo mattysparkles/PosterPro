@@ -118,7 +118,7 @@ def parse_operator_clipboard(html_fragment: str, plain_text: str, capture_page_u
         if item_id in seen:
             continue
         title_node = next((item for item in anchor.descendants()
-            if "s-item__title" in item.attrs.get("class", "").split()), None)
+            if {"s-item__title", "s-card__title"} & set(item.attrs.get("class", "").split())), None)
         title = re.sub(r"\s+", " ", (title_node or anchor).text()).strip()
         node = anchor
         candidate_text = ""
@@ -127,9 +127,9 @@ def parse_operator_clipboard(html_fragment: str, plain_text: str, capture_page_u
                 break
             text = re.sub(r"\s+", " ", node.text()).strip()
             card_class = node.attrs.get("class", "").lower()
-            if PRICE_RE.search(text) and ("s-item" in card_class or _date_text(text) or node is not anchor):
+            if PRICE_RE.search(text) and (any(kind in card_class for kind in ("s-item", "s-card")) or _date_text(text) or node is not anchor):
                 candidate_text = text
-                if "s-item" in card_class or len(text) >= len(title) + 12:
+                if any(kind in card_class for kind in ("s-item", "s-card")) or len(text) >= len(title) + 12:
                     break
             node = node.parent
         if not candidate_text or not title:
@@ -151,7 +151,7 @@ def parse_operator_clipboard(html_fragment: str, plain_text: str, capture_page_u
             "source_record_id": item_id, "title": title[:500], "price": price,
             "shipping_price": shipping, "currency": "USD", "condition": condition_match.group(1) if condition_match else None,
             "sold_date_text": _date_text(candidate_text), "source_url": item_url,
-            "page_status_evidence": status, "display_text_hash": hashlib.sha256(candidate_text.encode()).hexdigest(),
+            "page_status_evidence": status, "display_text_hash": hashlib.sha256(candidate_text.encode()).hexdigest(), "display_text": candidate_text[:3000],
             "attestation_block_reason": "Best Offer accepted price is not independently established." if BEST_OFFER_RE.search(candidate_text) else None,
         })
         seen.add(item_id)

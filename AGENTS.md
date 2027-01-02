@@ -1500,3 +1500,19 @@ requirements above. Credentials were not rotated or printed.
   stored photo thumbnails returned HTTP 200 with `image/*` content. 23 catalog
   listings remain available; one listing still has no stored photos.
 - No listing or marketplace records were changed.
+
+## 2027-01-02 - Automatic timeline research expansion
+
+- Extended the existing pricing worker, research jobs/sessions, photo analyser and
+  budget ledger to revisit timeline and recovered-photo inventory fairly.
+- Added application-driven Lens, shopping, retailer/marketplace and eBay sold
+  searches; challenges and unavailable evidence remain explicit waiting states.
+- Fixed grouped-photo descriptions being lost. Cached successful image batches
+  on existing reservations and retained conservative unknown-usage accounting.
+- Draft price replacement requires reviewed identity and at least three matched
+  verified sold observations; operator fields and remote listings are protected.
+- Focused regression checks passed. Release build and production feature
+  verification remain pending at this source checkpoint.
+- OpenAI eligibility is currently disabled and the paired browser is offline.
+  Facebook/Mercari live mapping is not claimed complete. See
+  `ops/TIMELINE_RESEARCH_20270102.md` for scope, blockers and rollback workflow.

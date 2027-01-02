@@ -202,13 +202,13 @@ celery_app.conf.update(
             "schedule": crontab(minute="*/5"),
             "args": [None, 2, False, ["intake_head_slate"]],
         },
-        # Adds real external asking-comparable provenance to a small number of
-        # unreviewed Google timeline drafts. It never changes a listing price
-        # or promotes a draft; those decisions remain behind quality review.
-        "research-google-intake-pricing-every-15m": {
+        # Review every timeline/recovered-photo item through the existing
+        # research ledger. Model calls use durable daily admission; only
+        # verified sold evidence can replace a machine-owned draft price.
+        "research-google-intake-pricing-every-5m": {
             "task": "research_google_intake_pricing",
-            "schedule": crontab(minute="*/15"),
-            "args": [5, False],
+            "schedule": crontab(minute="*/5"),
+            "args": [2, False, True],
         },
         # Vine pricing recovery refreshes bounded exact-ASIN offers and applies
         # positive ETV fallback; manual overrides and publication approval stay
