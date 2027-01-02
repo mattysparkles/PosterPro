@@ -398,6 +398,13 @@ class PhotoEnrichmentService:
             return parsed
         except Exception as exc:
             reconcile_durable(db, int(reservation["reservation_id"]), actual_tokens=PHOTO_GROUP_RESERVATION_TOKENS, state="RECONCILED", error="Unknown provider usage; conservatively charged reservation: " + type(exc).__name__)
+            # Charging unknown usage must not make a missing response look
+            # completed forever. A later attempt still reserves fresh budget.
+            from app.models.models import AIRequestReservation
+            failed = db.get(AIRequestReservation, reservation["reservation_id"])
+            if failed:
+                failed.state = "FAILED_RETRYABLE"
+                db.add(failed); db.commit()
             return {}
 
     def synthesize_group_evidence(self, evidence_records: list[dict[str, Any]]) -> dict[str, Any]:

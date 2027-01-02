@@ -398,6 +398,6 @@ def recover_stale_reservations(db, *, stale_minutes: int = 20, limit: int = 100)
     rows = db.execute(select(AIRequestReservation).where(AIRequestReservation.state.in_(["RESERVED", "RUNNING", "DISPATCHED"]), AIRequestReservation.updated_at < cutoff).order_by(AIRequestReservation.updated_at.asc()).limit(limit).with_for_update(skip_locked=True)).scalars().all()
     count = 0
     for row in rows:
-        reconcile_durable(db, row.id, actual_tokens=0, state="FAILED_RETRYABLE", error="stale reservation recovered after worker timeout")
+        reconcile_durable(db, row.id, actual_tokens=int(row.reserved_tokens or 0), state="FAILED_RETRYABLE", error="stale reservation recovered; unknown provider usage conservatively charged")
         count += 1
     return count

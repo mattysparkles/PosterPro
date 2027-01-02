@@ -104,3 +104,46 @@ def test_current_ebay_cards_preserve_sold_date_and_shipping():
     assert row['title'] == 'Acme AB123 Widget'
     assert row['sold_date_text'] == 'Jan 1, 2027'
     assert row['shipping_price'] == 0
+
+
+def test_group_timeout_accounts_reserved_budget_and_remains_retryable(db_session, tmp_path, monkeypatch):
+    import httpx
+    from datetime import date
+    from PIL import Image
+    from app.models.models import AIDailyBudget, AIRequestReservation
+    from app.services import photo_enrichment as photos
+    image = tmp_path / 'group.jpg'; Image.new('RGB', (10, 10)).save(image)
+    budget = AIDailyBudget(budget_date=date.today(), pool='small', safe_ceiling=100000,
+        reserved_tokens=photos.PHOTO_GROUP_RESERVATION_TOKENS, actual_tokens=0)
+    reservation = AIRequestReservation(input_signature='timeout-group', budget_date=date.today(), pool='small',
+        reserved_tokens=photos.PHOTO_GROUP_RESERVATION_TOKENS, state='RESERVED', purpose='photo_group_evidence')
+    db_session.add_all([budget, reservation]); db_session.commit()
+    monkeypatch.setattr(photos, 'resolve_openai_key', lambda *a: ('fake-test-key', 'test'))
+    monkeypatch.setattr(photos, 'reserve_durable', lambda *a, **kw: {'status': 'RESERVED', 'reservation_id': reservation.id})
+    def timeout(*args, **kwargs): raise httpx.ReadTimeout('test timeout')
+    monkeypatch.setattr(httpx.Client, 'post', timeout)
+    result = photos.PhotoEnrichmentService()._group_evidence_vision_batch([str(image)], db=db_session, user_id=None, lineage={})
+    assert result == {}
+    db_session.refresh(budget); db_session.refresh(reservation)
+    assert budget.actual_tokens == photos.PHOTO_GROUP_RESERVATION_TOKENS
+    assert budget.reserved_tokens == 0
+    assert reservation.state == 'FAILED_RETRYABLE'
+    # A completed batch can be recovered without repeating provider work.
+    reservation.result_json = {'identity': {'model': 'AB123'}, 'description': 'Saved evidence'}
+    reservation.state = 'RECONCILED'; db_session.commit()
+    monkeypatch.setattr(photos, 'reserve_durable', lambda *a, **kw: {'status': 'DUPLICATE_SUPPRESSED', 'reservation_id': reservation.id})
+    assert photos.PhotoEnrichmentService()._group_evidence_vision_batch([str(image)], db=db_session, user_id=None, lineage={})['description'] == 'Saved evidence'
+
+
+def test_worker_death_does_not_refund_unknown_provider_usage(db_session):
+    from datetime import date
+    from app.models.models import AIDailyBudget, AIRequestReservation
+    from app.services.ai_guard import recover_stale_reservations
+    budget = AIDailyBudget(budget_date=date.today(), pool='small', safe_ceiling=100000, reserved_tokens=50000, actual_tokens=0)
+    reservation = AIRequestReservation(input_signature='worker-died', budget_date=date.today(), pool='small',
+        reserved_tokens=50000, state='RUNNING', purpose='photo_group_evidence', updated_at=datetime.now(UTC).replace(tzinfo=None)-timedelta(hours=1))
+    db_session.add_all([budget, reservation]); db_session.commit()
+    assert recover_stale_reservations(db_session) == 1
+    db_session.refresh(budget)
+    assert budget.reserved_tokens == 0
+    assert budget.actual_tokens == 50000

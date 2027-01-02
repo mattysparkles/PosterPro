@@ -212,7 +212,8 @@ def run_timeline_research(db, listing, job):
     # A previous successful review is reused on provider retries.
     previous = source.get("automatic_product_review") or {}
     identity_current = previous.get("version") == TIMELINE_RESEARCH_VERSION and previous.get("input_signature", input_signature) == input_signature
-    if paths and not identity_current:
+    from app.core.config import settings
+    if paths and not identity_current and settings.openai_complimentary_traffic_eligible:
         context = {"version": TIMELINE_RESEARCH_VERSION, "title": listing.title,
             "specifics": listing.item_specifics or {}, "slate_facts": source.get("source_facts") or source.get("intake") or {},
             "search_observations": [{"source": p["source"], "text": p.get("text", "")[:2000]} for p in pages if p.get("status") == "observed"]}
